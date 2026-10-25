@@ -42,24 +42,16 @@ impl PluginRequestProcessor {
             return Ok(empty_response());
         }
 
-        let config = self.load_latest_config(/*fallback_cwd*/ None).await?;
+        let config = self
+            .load_catalog_config(cwds.as_deref().unwrap_or_default())
+            .await?;
         if !config.features.enabled(Feature::Plugins) {
             return Ok(empty_response());
         }
         let plugin_sharing_enabled = config.features.enabled(Feature::PluginSharing);
 
         let auth = self.auth_manager.auth().await;
-        if !self
-            .workspace_codex_plugins_enabled(&config, auth.as_ref())
-            .await
-        {
-            return Ok(empty_response());
-        }
-
         let auth_mode = auth.as_ref().map(CodexAuth::api_auth_mode);
-        self.thread_manager
-            .plugins_manager()
-            .set_auth_mode(auth_mode);
         let remote_plugin_enabled = config.features.enabled(Feature::RemotePlugin);
         let use_remote_global_catalog =
             remote_plugin_enabled && auth_mode.is_some_and(DomainAuthMode::uses_codex_backend);
@@ -102,6 +94,7 @@ impl PluginRequestProcessor {
 
             next_cursor = page.next_page_token;
             remote_results.reserve(page.plugins.len());
+            let plugin_policy = &config.plugins;
             for plugin in page.plugins {
                 let plugin_id = PluginId::parse(&plugin.id).map_err(|err| {
                     internal_error(format!("invalid remote plugin search result id: {err}"))
@@ -122,7 +115,7 @@ impl PluginRequestProcessor {
                     continue;
                 }
                 remote_results.push(plugin_search_result(
-                    remote_plugin_summary_to_info(plugin),
+                    remote_plugin_summary_to_info(plugin, plugin_policy),
                     plugin_id.marketplace_name,
                     /*marketplace_path*/ None,
                 ));

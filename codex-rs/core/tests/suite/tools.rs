@@ -2,12 +2,12 @@
 #![allow(clippy::unwrap_used)]
 
 use std::fs;
-use std::time::Duration;
-use std::time::Instant;
 
 use anyhow::Context;
 use anyhow::Result;
+use codex_config::test_support::CloudConfigBundleFixture;
 use codex_core::StartThreadOptions;
+use codex_core::TurnInputRequest;
 use codex_core::config::Constrained;
 use codex_core::sandboxing::SandboxPermissions;
 use codex_features::Feature;
@@ -16,6 +16,7 @@ use codex_protocol::dynamic_tools::DynamicToolNamespaceSpec;
 use codex_protocol::dynamic_tools::DynamicToolNamespaceTool;
 use codex_protocol::dynamic_tools::DynamicToolSpec;
 use codex_protocol::models::PermissionProfile;
+use codex_protocol::openai_models::ConfigShellToolType;
 use codex_protocol::permissions::FileSystemAccessMode;
 use codex_protocol::permissions::FileSystemPath;
 use codex_protocol::permissions::FileSystemSandboxEntry;
@@ -23,7 +24,6 @@ use codex_protocol::permissions::FileSystemSandboxPolicy;
 use codex_protocol::permissions::NetworkSandboxPolicy;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::EventMsg;
-use codex_protocol::protocol::Op;
 use codex_protocol::protocol::ThreadSettingsOverrides;
 use codex_protocol::user_input::UserInput;
 use core_test_support::assert_regex_match;
@@ -45,11 +45,13 @@ use core_test_support::submit_thread_settings;
 use core_test_support::test_codex::local;
 use core_test_support::test_codex::test_codex;
 use core_test_support::wait_for_event;
-use regex_lite::Regex;
+use pretty_assertions::assert_eq;
 use serde_json::Value;
 use serde_json::json;
 use test_case::test_case;
 use wiremock::ResponseTemplate;
+
+use super::direct_tool_metadata::tool_call_metadata;
 
 fn tool_names(body: &Value) -> Vec<String> {
     body.get("tools")
@@ -81,6 +83,7 @@ async fn strict_tool_collisions_fail_the_turn_before_sampling(
     let server = start_mock_server().await;
     let mut builder = test_codex().with_config(move |config| {
         config.tool_registry.error_on_tool_collisions = true;
+        config.update_plan_enabled = true;
         if pre_compact {
             config.model_auto_compact_token_limit = Some(0);
         }
@@ -123,26 +126,27 @@ async fn strict_tool_collisions_fail_the_turn_before_sampling(
             defer_loading: false,
         })]
     };
-    let thread = test
+    let codex_core::NewThread {
+        thread_id, thread, ..
+    } = test
         .thread_manager
         .start_thread(StartThreadOptions {
             dynamic_tools,
             ..StartThreadOptions::new(test.config.clone())
         })
-        .await?
-        .thread;
+        .await?;
 
     thread
-        .submit(Op::UserInput {
-            items: vec![UserInput::Text {
+        .start_or_steer_turn(
+            TurnInputRequest::user_input(vec![UserInput::Text {
                 text: "use the planning tool".to_string(),
                 text_elements: Vec::new(),
-            }],
-            final_output_json_schema: None,
-            responsesapi_client_metadata: None,
-            additional_context: Default::default(),
-            thread_settings: Default::default(),
-        })
+            }])
+            .on_start(codex_core::TurnStartOptions {
+                root_turn_id: Some("root-turn".into()),
+                ..Default::default()
+            }),
+        )
         .await?;
 
     let EventMsg::Error(error) =
@@ -163,6 +167,24 @@ async fn strict_tool_collisions_fail_the_turn_before_sampling(
         unreachable!("event predicate guarantees turn completion");
     };
     assert_eq!(completed.error, Some(error));
+    thread.flush_rollout().await?;
+    let history = test
+        .thread_store
+        .load_latest_model_context(codex_thread_store::LoadThreadHistoryParams {
+            thread_id,
+            include_archived: false,
+        })
+        .await?;
+    let attribution = history.items.iter().find_map(|item| match item {
+        codex_history::RolloutItem::EventMsg(EventMsg::TurnStarted(event))
+            if event.turn_id == completed.turn_id =>
+        {
+            event.root_turn_id.as_deref()
+        }
+        _ => None,
+    });
+    assert_eq!(attribution, Some("root-turn"));
+
     assert!(
         server
             .received_requests()
@@ -196,16 +218,10 @@ async fn strict_tool_collisions_do_not_duplicate_unrelated_compaction_errors() -
     let test = builder.build_with_auto_env(&server).await?;
 
     test.codex
-        .submit(Op::UserInput {
-            items: vec![UserInput::Text {
-                text: "trigger compaction".to_string(),
-                text_elements: Vec::new(),
-            }],
-            final_output_json_schema: None,
-            responsesapi_client_metadata: None,
-            additional_context: Default::default(),
-            thread_settings: Default::default(),
-        })
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+            text: "trigger compaction".to_string(),
+            text_elements: Vec::new(),
+        }]))
         .await?;
 
     let mut errors = Vec::new();
@@ -229,7 +245,7 @@ async fn strict_tool_collisions_do_not_duplicate_unrelated_compaction_errors() -
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn empty_turn_environments_omits_environment_backed_tools() -> Result<()> {
+async fn empty_turn_environments_keeps_environment_backed_tools() -> Result<()> {
     skip_if_no_network!(Ok(()));
 
     let server = start_mock_server().await;
@@ -244,6 +260,7 @@ async fn empty_turn_environments_omits_environment_backed_tools() -> Result<()> 
     .await;
 
     let mut builder = test_codex().with_config(|config| {
+        config.update_plan_enabled = true;
         config
             .features
             .enable(Feature::UnifiedExec)
@@ -261,8 +278,8 @@ async fn empty_turn_environments_omits_environment_backed_tools() -> Result<()> 
     );
     for environment_tool in ["exec_command", "write_stdin", "apply_patch", "view_image"] {
         assert!(
-            !tools.contains(&environment_tool.to_string()),
-            "{environment_tool} should be omitted for explicit empty turn environments; got {tools:?}"
+            tools.contains(&environment_tool.to_string()),
+            "{environment_tool} should remain available for explicit empty turn environments; got {tools:?}"
         );
     }
 
@@ -409,10 +426,15 @@ async fn namespaced_custom_tool_call_preserves_namespace_through_dispatch_and_re
         .and_then(Value::as_str)
         .map(str::to_string)
         .expect("custom tool call should include turn metadata");
+    let custom_tool_output = request.custom_tool_call_output(call_id);
+    let output_create_time = custom_tool_output
+        .pointer("/internal_chat_message_metadata_passthrough/create_time")
+        .and_then(Value::as_f64)
+        .expect("custom tool output should include a creation timestamp");
     assert_eq!(
         (
             strip_response_item_ids_from_json(Value::Array(custom_tool_calls)),
-            strip_response_item_ids_from_json(request.custom_tool_call_output(call_id)),
+            strip_response_item_ids_from_json(custom_tool_output),
         ),
         (
             Value::Array(vec![json!({
@@ -431,10 +453,12 @@ async fn namespaced_custom_tool_call_preserves_namespace_through_dispatch_and_re
                 "output": format!("unsupported custom tool call: {namespace}{tool_name}"),
                 "internal_chat_message_metadata_passthrough": {
                     "turn_id": turn_id,
+                    "create_time": output_create_time,
                     "executed_tool_calls": [{
                         "name": format!("{namespace}__{tool_name}"),
                         "arguments": input,
                     }],
+                    "tool_calls_complete": true,
                 },
             }),
         )
@@ -471,26 +495,22 @@ async fn namespaced_custom_tool_call_preserves_namespace_through_dispatch_and_re
     .await?;
     let escaped_request = escaped_mock.single_request();
     assert_eq!(
-        escaped_request.custom_tool_call_output(call_id)["internal_chat_message_metadata_passthrough"]
-            ["executed_tool_calls"],
-        json!([{
-            "name": format!("{namespace}__{tool_name}"),
-            "arguments": input,
-        }]),
+        tool_call_metadata(escaped_request.custom_tool_call_output(call_id)),
+        json!({
+            "executed_tool_calls": [{
+                "name": format!("{namespace}__{tool_name}"),
+                "arguments": input,
+            }],
+            "tool_calls_complete": true,
+        }),
     );
     let expected_escaped_calls = json!([{
         "name": format!("{namespace}__{tool_name}"),
-        "arguments": {
-            "_codex_executed_tool_call_truncated": {
-                "original_bytes": serde_json::to_vec(&escaped_input)?.len(),
-                "max_bytes": 8 * 1024,
-            },
-        },
+        "arguments": escaped_input,
     }]);
     assert_eq!(
-        escaped_request.custom_tool_call_output(escaped_call_id)["internal_chat_message_metadata_passthrough"]
-            ["executed_tool_calls"],
-        expected_escaped_calls,
+        tool_call_metadata(escaped_request.custom_tool_call_output(escaped_call_id)),
+        json!({"executed_tool_calls": expected_escaped_calls, "tool_calls_complete": true}),
     );
 
     let direct_exec_call_id = "custom-direct-exec";
@@ -525,17 +545,12 @@ async fn namespaced_custom_tool_call_preserves_namespace_through_dispatch_and_re
 
     let direct_exec_request = direct_exec_mock.single_request();
     assert_eq!(
-        direct_exec_request.custom_tool_call_output(call_id)["internal_chat_message_metadata_passthrough"]
-            ["executed_tool_calls"],
-        json!([{
-            "name": format!("{namespace}__{tool_name}"),
-            "arguments": input,
-        }]),
+        tool_call_metadata(direct_exec_request.custom_tool_call_output(call_id)),
+        tool_call_metadata(escaped_request.custom_tool_call_output(call_id)),
     );
     assert_eq!(
-        direct_exec_request.custom_tool_call_output(escaped_call_id)["internal_chat_message_metadata_passthrough"]
-            ["executed_tool_calls"],
-        expected_escaped_calls,
+        tool_call_metadata(direct_exec_request.custom_tool_call_output(escaped_call_id)),
+        tool_call_metadata(escaped_request.custom_tool_call_output(escaped_call_id)),
     );
     let direct_exec_output = direct_exec_request.custom_tool_call_output(direct_exec_call_id);
     assert_eq!(
@@ -543,18 +558,21 @@ async fn namespaced_custom_tool_call_preserves_namespace_through_dispatch_and_re
         json!("unsupported custom tool call: exec"),
     );
     assert_eq!(
-        direct_exec_output["internal_chat_message_metadata_passthrough"]["executed_tool_calls"],
-        json!([{
-            "name": codex_code_mode::PUBLIC_TOOL_NAME,
-            "arguments": input,
-        }]),
+        tool_call_metadata(direct_exec_output),
+        json!({
+            "executed_tool_calls": [{
+                "name": codex_code_mode::PUBLIC_TOOL_NAME,
+                "arguments": input,
+            }],
+            "tool_calls_complete": true,
+        }),
     );
 
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn shell_command_escalated_permissions_rejected_then_ok() -> Result<()> {
+async fn exec_command_escalated_permissions_rejected_then_ok() -> Result<()> {
     skip_if_no_network!(Ok(()));
 
     let server = start_mock_server().await;
@@ -575,19 +593,19 @@ async fn shell_command_escalated_permissions_rejected_then_ok() -> Result<()> {
     .await?;
 
     let command = "echo shell ok";
-    let call_id_blocked = "shell-command-blocked";
-    let call_id_success = "shell-command-success";
+    let call_id_blocked = "exec-command-blocked";
+    let call_id_success = "exec-command-success";
 
     let first_args = json!({
-        "command": command,
+        "cmd": command,
         "login": false,
-        "timeout_ms": 1_000,
+        "yield_time_ms": 1_000,
         "sandbox_permissions": SandboxPermissions::RequireEscalated,
     });
     let second_args = json!({
-        "command": command,
+        "cmd": command,
         "login": false,
-        "timeout_ms": 1_000,
+        "yield_time_ms": 10_000,
     });
 
     mount_sse_once(
@@ -596,7 +614,7 @@ async fn shell_command_escalated_permissions_rejected_then_ok() -> Result<()> {
             ev_response_created("resp-1"),
             ev_function_call(
                 call_id_blocked,
-                "shell_command",
+                "exec_command",
                 &serde_json::to_string(&first_args)?,
             ),
             ev_completed("resp-1"),
@@ -609,7 +627,7 @@ async fn shell_command_escalated_permissions_rejected_then_ok() -> Result<()> {
             ev_response_created("resp-2"),
             ev_function_call(
                 call_id_success,
-                "shell_command",
+                "exec_command",
                 &serde_json::to_string(&second_args)?,
             ),
             ev_completed("resp-2"),
@@ -625,12 +643,11 @@ async fn shell_command_escalated_permissions_rejected_then_ok() -> Result<()> {
     )
     .await;
 
-    test.submit_text_turn("run the shell_command script")
-        .await?;
+    test.submit_text_turn("run the exec_command script").await?;
 
     let policy = AskForApproval::Never;
     let expected_message = format!(
-        "approval policy is {policy:?}; reject command — you should not ask for escalated permissions if the approval policy is {policy:?}"
+        "approval policy is {policy:?}; reject command — you cannot ask for escalated permissions if the approval policy is {policy:?}"
     );
 
     let blocked_output = second_mock
@@ -649,7 +666,7 @@ async fn shell_command_escalated_permissions_rejected_then_ok() -> Result<()> {
         .and_then(|(content, _)| content)
         .expect("success output string");
     assert_regex_match(
-        r"(?s)^Exit code: 0\nWall time: [0-9]+(?:\.[0-9]+)? seconds\nOutput:\nshell ok\n?$",
+        r"(?s)^(?:Chunk ID: [^\n]+\n)?Wall time: [0-9]+(?:\.[0-9]+)? seconds\nProcess exited with code 0\n(?:Original token count: \d+\n)?Output:\nshell ok\n?$",
         &success_output,
     );
 
@@ -657,32 +674,32 @@ async fn shell_command_escalated_permissions_rejected_then_ok() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn sandbox_denied_shell_command_returns_original_output() -> Result<()> {
+async fn sandbox_denied_exec_command_returns_original_output() -> Result<()> {
     skip_if_no_network!(Ok(()));
 
     let server = start_mock_server().await;
     let mut builder = test_codex().with_model("gpt-5.4");
     let fixture = builder.build(&server).await?;
 
-    let call_id = "sandbox-denied-shell-command";
+    let call_id = "sandbox-denied-exec-command";
     let target_path = fixture.workspace_path("sandbox-denied.txt");
     let sentinel = "sandbox-denied sentinel output";
     let command = format!(
-        "printf {sentinel:?}; printf {content:?} > {path:?}",
+        "printf {sentinel:?} >&2; printf {content:?} > {path:?}",
         sentinel = format!("{sentinel}\n"),
         content = "sandbox denied",
-        path = &target_path
+        path = target_path
     );
     let args = json!({
-        "command": command,
+        "cmd": command,
         "login": false,
-        "timeout_ms": 5_000,
+        "yield_time_ms": 5_000,
     });
 
     let responses = vec![
         sse(vec![
             ev_response_created("resp-1"),
-            ev_function_call(call_id, "shell_command", &serde_json::to_string(&args)?),
+            ev_function_call(call_id, "exec_command", &serde_json::to_string(&args)?),
             ev_completed("resp-1"),
         ]),
         sse(vec![
@@ -702,13 +719,10 @@ async fn sandbox_denied_shell_command_returns_original_output() -> Result<()> {
     let output_text = mock
         .function_call_output_text(call_id)
         .context("shell output present")?;
-    let exit_code_line = output_text
+    let exit_code = output_text
         .lines()
-        .next()
-        .context("exit code line present")?;
-    let exit_code = exit_code_line
-        .strip_prefix("Exit code: ")
-        .context("exit code prefix present")?
+        .find_map(|line| line.strip_prefix("Process exited with code "))
+        .context("exit code line present")?
         .trim()
         .parse::<i32>()
         .context("exit code is integer")?;
@@ -747,7 +761,7 @@ async fn sandbox_denied_shell_command_returns_original_output() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn shell_command_enforces_glob_deny_read_policy() -> Result<()> {
+async fn exec_command_enforces_glob_deny_read_policy() -> Result<()> {
     skip_if_no_network!(Ok(()));
     skip_if_sandbox!(Ok(()));
 
@@ -784,22 +798,22 @@ async fn shell_command_enforces_glob_deny_read_policy() -> Result<()> {
     fs::write(&denied_path, format!("{secret}\n")).context("write denied fixture")?;
     fs::write(&allowed_path, format!("{allowed}\n")).context("write allowed fixture")?;
 
-    let call_id = "shell-command-glob-deny-read";
+    let call_id = "exec-command-glob-deny-read";
     let command = format!(
         "rc=0; cat {denied_path:?} || rc=$?; cat {allowed_path:?}; exit \"$rc\"",
         denied_path = denied_path.to_string_lossy(),
         allowed_path = allowed_path.to_string_lossy(),
     );
     let args = json!({
-        "command": command,
+        "cmd": command,
         "login": false,
-        "timeout_ms": 1_000,
+        "yield_time_ms": 10_000,
     });
 
     let responses = vec![
         sse(vec![
             ev_response_created("resp-1"),
-            ev_function_call(call_id, "shell_command", &serde_json::to_string(&args)?),
+            ev_function_call(call_id, "exec_command", &serde_json::to_string(&args)?),
             ev_completed("resp-1"),
         ]),
         sse(vec![
@@ -817,13 +831,10 @@ async fn shell_command_enforces_glob_deny_read_policy() -> Result<()> {
     let output_text = mock
         .function_call_output_text(call_id)
         .context("shell output present")?;
-    let exit_code_line = output_text
+    let exit_code = output_text
         .lines()
-        .next()
-        .context("exit code line present")?;
-    let exit_code = exit_code_line
-        .strip_prefix("Exit code: ")
-        .context("exit code prefix present")?
+        .find_map(|line| line.strip_prefix("Process exited with code "))
+        .context("exit code line present")?
         .trim()
         .parse::<i32>()
         .context("exit code is integer")?;
@@ -852,7 +863,15 @@ async fn shell_command_enforces_glob_deny_read_policy() -> Result<()> {
     Ok(())
 }
 
-async fn collect_tools(use_unified_exec: bool) -> Result<Vec<String>> {
+#[derive(Clone, Copy, Debug)]
+enum CommandToolAvailability {
+    Default,
+    ManagedUnifiedExecDisabled,
+    ShellToolDisabled,
+    ModelDisabled,
+}
+
+async fn collect_tools(availability: CommandToolAvailability) -> Result<Vec<String>> {
     let server = start_mock_server().await;
 
     let responses = vec![sse(vec![
@@ -862,19 +881,30 @@ async fn collect_tools(use_unified_exec: bool) -> Result<Vec<String>> {
     ])];
     let mock = mount_sse_sequence(&server, responses).await;
 
-    let mut builder = test_codex().with_config(move |config| {
-        if use_unified_exec {
+    let mut builder = match availability {
+        CommandToolAvailability::Default => test_codex(),
+        CommandToolAvailability::ManagedUnifiedExecDisabled => test_codex()
+            .with_cloud_config_bundle(
+                CloudConfigBundleFixture::loader_with_enterprise_requirement(
+                    r#"
+[features]
+unified_exec = false
+shell_tool = true
+"#,
+                ),
+            ),
+        CommandToolAvailability::ShellToolDisabled => test_codex().with_config(|config| {
             config
                 .features
-                .enable(Feature::UnifiedExec)
+                .disable(Feature::ShellTool)
                 .expect("test config should allow feature update");
-        } else {
-            config
-                .features
-                .disable(Feature::UnifiedExec)
-                .expect("test config should allow feature update");
+        }),
+        CommandToolAvailability::ModelDisabled => {
+            test_codex().with_model_info_override("gpt-5.4", |model| {
+                model.shell_type = ConfigShellToolType::Disabled;
+            })
         }
-    });
+    };
     let test = builder.build(&server).await?;
 
     test.submit_turn_with_approval_and_permission_profile(
@@ -892,208 +922,38 @@ async fn collect_tools(use_unified_exec: bool) -> Result<Vec<String>> {
 async fn unified_exec_spec_toggle_end_to_end() -> Result<()> {
     skip_if_no_network!(Ok(()));
 
-    let tools_disabled = collect_tools(/*use_unified_exec*/ false).await?;
-    assert!(
-        !tools_disabled.iter().any(|name| name == "exec_command"),
-        "tools list should not include exec_command when disabled: {tools_disabled:?}"
-    );
-    assert!(
-        !tools_disabled.iter().any(|name| name == "write_stdin"),
-        "tools list should not include write_stdin when disabled: {tools_disabled:?}"
-    );
-
-    let tools_enabled = collect_tools(/*use_unified_exec*/ true).await?;
-    assert!(
-        tools_enabled.iter().any(|name| name == "exec_command"),
-        "tools list should include exec_command when enabled: {tools_enabled:?}"
-    );
-    assert!(
-        tools_enabled.iter().any(|name| name == "write_stdin"),
-        "tools list should include write_stdin when enabled: {tools_enabled:?}"
-    );
-
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn shell_command_timeout_includes_timeout_prefix_and_metadata() -> Result<()> {
-    skip_if_no_network!(Ok(()));
-
-    let server = start_mock_server().await;
-    let mut builder = test_codex().with_model("test-gpt-5-codex");
-    let test = builder.build(&server).await?;
-
-    let call_id = "shell-command-timeout";
-    let timeout_ms = 50u64;
-    let args = json!({
-        "command": "yes line | head -n 400; sleep 1",
-        "login": false,
-        "timeout_ms": timeout_ms,
-    });
-
-    mount_sse_once(
-        &server,
-        sse(vec![
-            ev_response_created("resp-1"),
-            ev_function_call(call_id, "shell_command", &serde_json::to_string(&args)?),
-            ev_completed("resp-1"),
-        ]),
-    )
-    .await;
-    let second_mock = mount_sse_once(
-        &server,
-        sse(vec![
-            ev_assistant_message("msg-1", "done"),
-            ev_completed("resp-2"),
-        ]),
-    )
-    .await;
-
-    test.submit_turn_with_approval_and_permission_profile(
-        "run a long command",
-        AskForApproval::Never,
-        PermissionProfile::Disabled,
-    )
-    .await?;
-
-    let timeout_item = second_mock.single_request().function_call_output(call_id);
-
-    let output_str = timeout_item
-        .get("output")
-        .and_then(Value::as_str)
-        .expect("timeout output string");
-
-    // The exec path can report a timeout in two ways depending on timing:
-    // 1) Structured JSON with exit_code 124 and a timeout prefix (preferred), or
-    // 2) A plain error string if the child is observed as killed by a signal first.
-    if let Ok(output_json) = serde_json::from_str::<Value>(output_str) {
-        assert_eq!(
-            output_json["metadata"]["exit_code"].as_i64(),
-            Some(124),
-            "expected timeout exit code 124",
-        );
-
-        let stdout = output_json["output"].as_str().unwrap_or_default();
-        assert!(
-            stdout.contains("command timed out"),
-            "timeout output missing `command timed out`: {stdout}"
-        );
-    } else {
-        let normalized_output = output_str
-            .replace("\r\n", "\n")
-            .replace('\r', "\n")
-            .trim_end_matches('\n')
-            .to_string();
-
-        let shell_output_pattern = r"(?s)^Exit code: 124\nWall time: [0-9]+(?:\.[0-9]+)? seconds\nOutput:\ncommand timed out after [0-9]+ milliseconds\n(?:.*)?$";
-        if Regex::new(shell_output_pattern)
-            .expect("shell timeout output regex should compile")
-            .is_match(&normalized_output)
-        {
-            return Ok(());
+    for availability in [
+        CommandToolAvailability::ShellToolDisabled,
+        CommandToolAvailability::ModelDisabled,
+    ] {
+        let tools = collect_tools(availability).await?;
+        for command_tool in ["exec_command", "write_stdin"] {
+            assert!(
+                !tools.iter().any(|name| name == command_tool),
+                "tools list should not include {command_tool} for {availability:?}: {tools:?}"
+            );
         }
-
-        // Fallback: accept the signal classification path to deflake the test.
-        let signal_pattern = r"(?is)^execution error:.*signal.*$";
-        assert_regex_match(signal_pattern, output_str);
     }
 
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn shell_command_timeout_handles_background_grandchild_stdout() -> Result<()> {
-    skip_if_no_network!(Ok(()));
-
-    let server = start_mock_server().await;
-    let mut builder = test_codex().with_model("gpt-5.4").with_config(|config| {
-        config
-            .permissions
-            .set_permission_profile(PermissionProfile::Disabled)
-            .expect("set permission profile");
-    });
-    let test = builder.build(&server).await?;
-
-    let call_id = "shell-command-grandchild-timeout";
-    let pid_path = test.cwd.path().join("grandchild_pid.txt");
-    let script_path = test.cwd.path().join("spawn_detached.py");
-    let script = format!(
-        r#"import subprocess
-import time
-from pathlib import Path
-
-# Spawn a detached grandchild that inherits stdout/stderr so the pipe stays open.
-proc = subprocess.Popen(["/bin/sh", "-c", "sleep 60"], start_new_session=True)
-Path({pid_path:?}).write_text(str(proc.pid))
-time.sleep(60)
-"#
-    );
-    fs::write(&script_path, script)?;
-
-    let args = json!({
-        "command": format!("python3 {:?}", script_path.to_string_lossy()),
-        "login": false,
-        "timeout_ms": 200,
-    });
-
-    mount_sse_once(
-        &server,
-        sse(vec![
-            ev_response_created("resp-1"),
-            ev_function_call(call_id, "shell_command", &serde_json::to_string(&args)?),
-            ev_completed("resp-1"),
-        ]),
-    )
-    .await;
-    let second_mock = mount_sse_once(
-        &server,
-        sse(vec![
-            ev_assistant_message("msg-1", "done"),
-            ev_completed("resp-2"),
-        ]),
-    )
-    .await;
-
-    let start = Instant::now();
-    let output_str = tokio::time::timeout(Duration::from_secs(10), async {
-        test.submit_turn_with_approval_and_permission_profile(
-            "run a command with a detached grandchild",
-            AskForApproval::Never,
-            PermissionProfile::Disabled,
-        )
-        .await?;
-        let timeout_item = second_mock.single_request().function_call_output(call_id);
-        timeout_item
-            .get("output")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .context("timeout output string")
-    })
-    .await
-    .context("exec call should not hang waiting for grandchild pipes to close")??;
-    let elapsed = start.elapsed();
-
-    if let Ok(output_json) = serde_json::from_str::<Value>(&output_str) {
-        assert_eq!(
-            output_json["metadata"]["exit_code"].as_i64(),
-            Some(124),
-            "expected timeout exit code 124",
-        );
-    } else {
-        let timeout_pattern = r"(?is)command timed out|timeout";
-        assert_regex_match(timeout_pattern, &output_str);
+    for availability in [CommandToolAvailability::Default] {
+        let tools = collect_tools(availability).await?;
+        for command_tool in ["exec_command", "write_stdin"] {
+            assert!(
+                tools.iter().any(|name| name == command_tool),
+                "tools list should include {command_tool} for {availability:?}: {tools:?}"
+            );
+        }
     }
 
+    let tools = collect_tools(CommandToolAvailability::ManagedUnifiedExecDisabled).await?;
     assert!(
-        elapsed < Duration::from_secs(9),
-        "command should return shortly after timeout even with live grandchildren: {elapsed:?}"
+        tools.iter().any(|name| name == "exec_command"),
+        "managed unified-exec disable should keep one-shot command execution: {tools:?}"
     );
-
-    if let Ok(pid_str) = fs::read_to_string(&pid_path)
-        && let Ok(pid) = pid_str.trim().parse::<libc::pid_t>()
-    {
-        unsafe { libc::kill(pid, libc::SIGKILL) };
-    }
+    assert!(
+        !tools.iter().any(|name| name == "write_stdin"),
+        "managed unified-exec disable must not expose retained process authority: {tools:?}"
+    );
 
     Ok(())
 }

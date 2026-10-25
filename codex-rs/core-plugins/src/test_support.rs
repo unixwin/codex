@@ -19,8 +19,17 @@ use codex_exec_server::LOCAL_FS;
 use codex_http_client::ClientRouteClass;
 use codex_http_client::HttpClientFactory;
 use codex_http_client::OutboundProxyPolicy;
+use codex_http_client::RequestBuilder;
 use codex_http_client::RouteAwareClientPool;
-use codex_http_client::RouteAwareRequestBuilder;
+use codex_login::AuthHeaders;
+use codex_login::AuthManager;
+use codex_login::CodexAuth;
+use codex_login::ExternalAuth;
+use codex_login::ExternalAuthFuture;
+use codex_login::ExternalAuthRefreshContext;
+use codex_login::auth::BedrockAccessKeysAuth;
+use codex_login::auth::BedrockApiKeyAuth;
+use codex_login::test_support::auth_manager_from_optional_auth;
 use codex_protocol::auth::AuthMode;
 use codex_protocol::protocol::Product;
 use codex_protocol::protocol::SkillScope;
@@ -33,6 +42,7 @@ use codex_skills::SkillRootLoadRequest;
 use codex_skills::SkillRootLoader;
 use codex_skills::parse_skill_frontmatter_metadata;
 use codex_utils_absolute_path::AbsolutePathBuf;
+use codex_utils_path_uri::PathUri;
 use codex_utils_plugins::PluginSkillRoot;
 use codex_utils_plugins::SkillDiscoveryMode;
 use codex_utils_plugins::migrated_command_skills_root;
@@ -42,8 +52,24 @@ use toml::Value;
 pub(crate) const TEST_CURATED_PLUGIN_SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 pub(crate) const TEST_CURATED_PLUGIN_CACHE_VERSION: &str = "01234567";
 
+#[cfg(windows)]
+/// Model redirected directories without requiring Windows symlink privileges.
+pub(crate) fn create_directory_junction(target: &Path, alias: &Path) {
+    let output = codex_utils_process::background_command("cmd")
+        .args(["/D", "/C", "mklink", "/J"])
+        .arg(alias)
+        .arg(target)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "mklink /J failed: {output:?}");
+}
+
 pub(crate) fn test_plugins_manager(codex_home: PathBuf) -> PluginsManager {
-    PluginsManager::new(codex_home, test_skill_root_loader())
+    PluginsManager::new(
+        codex_home,
+        test_auth_manager(/*auth_mode*/ None),
+        test_skill_root_loader(),
+    )
 }
 
 pub(crate) fn test_plugins_manager_with_options(
@@ -54,9 +80,79 @@ pub(crate) fn test_plugins_manager_with_options(
     PluginsManager::new_with_options(
         codex_home,
         restriction_product,
-        auth_mode,
+        test_auth_manager(auth_mode),
         test_skill_root_loader(),
     )
+}
+
+pub(crate) fn test_plugins_manager_with_auth_manager(
+    codex_home: PathBuf,
+    restriction_product: Option<Product>,
+    auth_manager: Arc<AuthManager>,
+) -> PluginsManager {
+    PluginsManager::new_with_options(
+        codex_home,
+        restriction_product,
+        auth_manager,
+        test_skill_root_loader(),
+    )
+}
+
+pub(crate) fn test_auth_manager(auth_mode: Option<AuthMode>) -> Arc<AuthManager> {
+    auth_manager_from_optional_auth(test_codex_auth(auth_mode))
+}
+
+pub(crate) async fn set_test_auth_mode(auth_manager: &AuthManager, auth_mode: Option<AuthMode>) {
+    set_test_auth(auth_manager, test_codex_auth(auth_mode)).await;
+}
+
+pub(crate) async fn set_test_auth(auth_manager: &AuthManager, auth: Option<CodexAuth>) {
+    let Some(auth) = auth else {
+        auth_manager.clear_external_auth();
+        return;
+    };
+    auth_manager
+        .set_external_auth(Arc::new(StaticExternalAuth(auth)))
+        .await
+        .expect("test auth should update");
+}
+
+fn test_codex_auth(auth_mode: Option<AuthMode>) -> Option<CodexAuth> {
+    auth_mode.map(|auth_mode| match auth_mode {
+        AuthMode::ApiKey => CodexAuth::from_api_key("test-api-key"),
+        AuthMode::Chatgpt => CodexAuth::create_dummy_chatgpt_auth_for_testing(),
+        AuthMode::ChatgptAuthTokens => CodexAuth::from_external_chatgpt_tokens(
+            "header.e30.test",
+            "test-account",
+            /*chatgpt_plan_type*/ None,
+        )
+        .expect("test ChatGPT tokens should parse"),
+        AuthMode::Headers => CodexAuth::Headers(AuthHeaders::new(http::HeaderMap::new())),
+        AuthMode::BedrockApiKey => CodexAuth::BedrockApiKey(BedrockApiKeyAuth {
+            api_key: "test-api-key".to_string(),
+            region: "us-east-1".to_string(),
+        }),
+        AuthMode::BedrockAccessKeys => CodexAuth::BedrockAccessKeys(BedrockAccessKeysAuth {
+            access_key_id: "test-access-key-id".to_string(),
+            secret_access_key: "test-secret-access-key".to_string(),
+            session_token: None,
+        }),
+        AuthMode::AgentIdentity | AuthMode::PersonalAccessToken => {
+            panic!("test auth mode requires a purpose-built CodexAuth")
+        }
+    })
+}
+
+struct StaticExternalAuth(CodexAuth);
+
+impl ExternalAuth for StaticExternalAuth {
+    fn resolve(&self) -> ExternalAuthFuture<'_, CodexAuth> {
+        Box::pin(async { Ok(self.0.clone()) })
+    }
+
+    fn refresh(&self, _context: ExternalAuthRefreshContext) -> ExternalAuthFuture<'_, CodexAuth> {
+        Box::pin(async { Ok(self.0.clone()) })
+    }
 }
 
 pub(crate) fn test_skill_root_loader() -> Arc<dyn SkillRootLoader<PluginSkillRoot>> {
@@ -118,9 +214,17 @@ impl SkillRootLoader<PluginSkillRoot> for TestSkillRootLoader {
                 outcome.errors.extend(snapshot.errors);
             }
             outcome.skills.sort_by(|left, right| {
-                left.name
-                    .cmp(&right.name)
-                    .then_with(|| left.path_to_skills_md.cmp(&right.path_to_skills_md))
+                left.name.cmp(&right.name).then_with(|| {
+                    left.path_to_skills_md
+                        .to_abs_path()
+                        .expect("host test skill path")
+                        .cmp(
+                            &right
+                                .path_to_skills_md
+                                .to_abs_path()
+                                .expect("host test skill path"),
+                        )
+                })
             });
             outcome
         })
@@ -178,7 +282,10 @@ fn load_test_skill_root(root: &PluginSkillRoot) -> LoadedSkillRoot {
                 });
             match parsed {
                 Ok(parsed) => {
-                    discovery_paths.insert(canonical_path.clone(), path);
+                    discovery_paths.insert(
+                        PathUri::from_abs_path(&canonical_path),
+                        PathUri::from_abs_path(&path),
+                    );
                     skills.push(SkillMetadata {
                         name: format!("{}:{}", root.plugin_namespace, parsed.name),
                         description: parsed.description,
@@ -186,7 +293,7 @@ fn load_test_skill_root(root: &PluginSkillRoot) -> LoadedSkillRoot {
                         interface: None,
                         dependencies: None,
                         policy: None,
-                        path_to_skills_md: canonical_path,
+                        path_to_skills_md: PathUri::from_abs_path(&canonical_path),
                         scope: SkillScope::User,
                         plugin_id: Some(root.plugin_identity.plugin_id.clone()),
                         remote_plugin_id: root.plugin_identity.remote_plugin_id.clone(),
@@ -237,7 +344,7 @@ impl RecordingHttpClientSelector {
 }
 
 impl HttpClientSelector for RecordingHttpClientSelector {
-    fn request(&self, method: Method, url: &str) -> RouteAwareRequestBuilder {
+    fn request(&self, method: Method, url: &str) -> RequestBuilder {
         match self.selected_urls.lock() {
             Ok(mut selected_urls) => selected_urls.push(url.to_string()),
             Err(error) => panic!("selected URL recorder lock should not be poisoned: {error}"),
@@ -256,6 +363,7 @@ pub(crate) fn recording_remote_plugin_service_config(
     (
         RemotePluginServiceConfig {
             chatgpt_base_url,
+            product_sku: crate::remote::CODEX_PRODUCT_SKU.to_string(),
             http_clients,
         },
         selected_urls,
@@ -405,6 +513,11 @@ pub(crate) async fn load_plugins_config(codex_home: &Path, cwd: &Path) -> Plugin
         .to_string();
     PluginsConfigInput::new(
         config_layer_stack,
+        effective_config
+            .clone()
+            .try_into::<codex_config::config_toml::ConfigToml>()
+            .unwrap()
+            .plugins,
         model_provider_id,
         feature_enabled(&effective_config, "plugins", /*default_enabled*/ true),
         feature_enabled(
@@ -414,6 +527,7 @@ pub(crate) async fn load_plugins_config(codex_home: &Path, cwd: &Path) -> Plugin
         ),
         "https://chatgpt.com/backend-api/".to_string(),
         test_http_client_factory(),
+        /*product_sku*/ None,
     )
 }
 

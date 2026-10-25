@@ -1,4 +1,5 @@
 use crate::config::Config;
+use crate::environment_selection::TurnEnvironmentSnapshot;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 use codex_analytics::InvocationType;
@@ -6,22 +7,30 @@ use codex_analytics::SkillInvocation;
 use codex_analytics::SkillInvocationLocation;
 use codex_analytics::TrackEventsContext;
 use codex_analytics::build_track_events_context;
+use codex_core_plugins::PluginsManager;
+use codex_exec_server::ExecutorFileSystem;
 use codex_extension_api::SkillInvocationInput;
 use codex_extension_api::SkillInvocationKind;
+use codex_otel::SkillInvocationEvent;
+use codex_otel::SkillInvocationType;
 use codex_otel::sanitize_metric_tag_value;
 use codex_protocol::protocol::SkillScope;
 use codex_skills::SkillMetadata;
 use codex_skills_extension::HostSkillsLoadInput;
+use codex_skills_extension::InjectedHostSkillPrompts;
 use codex_skills_extension::detect_implicit_skill_invocation;
+use codex_skills_extension::record_plugin_turn_usage;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::PathUri;
 use codex_utils_plugins::PluginSkillRoot;
 use std::collections::HashSet;
+use std::sync::Arc;
 use tokio::sync::Mutex;
 
 #[derive(Debug, Default)]
 struct ImplicitSkillInvocations(Mutex<HashSet<String>>);
 
+#[cfg(test)]
 pub(crate) fn skills_load_input_from_config(
     config: &Config,
     effective_skill_roots: Vec<PluginSkillRoot>,
@@ -33,7 +42,38 @@ pub(crate) fn skills_load_input_from_config(
     )
 }
 
-pub(crate) fn emit_explicit_skill_invocations(
+/// Pair repository discovery inputs with their captured filesystem owner.
+/// Keep preparation synchronous so it adds no nested startup or resume future.
+pub(crate) fn skills_load_input_for_environments(
+    config: &Config,
+    plugins_manager: &PluginsManager,
+    effective_skill_roots: Vec<PluginSkillRoot>,
+    environments: &TurnEnvironmentSnapshot,
+) -> (HostSkillsLoadInput, Option<Arc<dyn ExecutorFileSystem>>) {
+    // Preserve primary-repository discovery independently of the host config cwd.
+    let workspace = environments.primary().and_then(|environment| {
+        environment
+            .cwd()
+            .to_abs_path()
+            .ok()
+            .map(|cwd| (cwd, environment.environment.get_filesystem()))
+    });
+    let (cwd, fs) = match workspace {
+        Some((cwd, fs)) => (cwd, Some(fs)),
+        None => (config.cwd.clone(), None),
+    };
+    let input = HostSkillsLoadInput::new(
+        cwd,
+        effective_skill_roots,
+        config.config_layer_stack.clone(),
+    )
+    .with_plugin_skill_snapshots(
+        plugins_manager.plugin_skill_snapshots_for_config(&config.plugins_config_input()),
+    );
+    (input, fs)
+}
+
+pub(crate) async fn emit_explicit_skill_invocations(
     sess: &Session,
     turn_context: &TurnContext,
     mentioned_skills: &[SkillMetadata],
@@ -44,9 +84,17 @@ pub(crate) fn emit_explicit_skill_invocations(
         .iter()
         .map(|skill| &skill.path_to_skills_md)
         .collect::<HashSet<_>>();
+    let model_slug_tag = sanitize_metric_tag_value(turn_context.model_info().slug.as_str());
+    let reasoning_effort = turn_context.effective_reasoning_effort_for_tracing();
     for skill in mentioned_skills {
         let skill_name_tag = sanitize_metric_tag_value(skill.name.as_str());
+        let plugin_id_tag =
+            sanitize_metric_tag_value(skill.plugin_id.as_deref().unwrap_or("unattributed"));
         let status = if injected_skill_paths.contains(&skill.path_to_skills_md) {
+            record_plugin_turn_usage(
+                turn_context.extension_data.as_ref(),
+                skill.plugin_id.as_deref(),
+            );
             "ok"
         } else {
             "error"
@@ -58,8 +106,45 @@ pub(crate) fn emit_explicit_skill_invocations(
                 ("status", status),
                 ("skill", skill_name_tag.as_str()),
                 ("invoke_type", "explicit"),
+                ("plugin_id", plugin_id_tag.as_str()),
+                ("model_slug", model_slug_tag.as_str()),
+                ("reasoning_effort", reasoning_effort.as_str()),
             ],
         );
+    }
+
+    let injected_host_skill_prompts = turn_context
+        .extension_data
+        .get::<InjectedHostSkillPrompts>();
+    for skill in injected_skills {
+        let skill_resource = skill.path_to_skills_md.inferred_native_path_string();
+        if injected_host_skill_prompts
+            .as_ref()
+            .is_some_and(|prompts| prompts.is_superseded_path(&skill_resource))
+        {
+            continue;
+        }
+        turn_context
+            .session_telemetry
+            .skill_invocation(SkillInvocationEvent {
+                turn_id: &turn_context.sub_id,
+                skill_name: &skill.name,
+                scope: Some(skill.scope),
+                plugin_id: skill.plugin_id.as_deref(),
+                invocation_type: SkillInvocationType::Explicit,
+            });
+        for contributor in sess.services.extensions.skill_invocation_contributors() {
+            contributor
+                .on_skill_invocation(SkillInvocationInput {
+                    session_store: &sess.services.session_extension_data,
+                    thread_store: &sess.services.thread_extension_data,
+                    turn_store: turn_context.extension_data.as_ref(),
+                    turn_id: turn_context.sub_id.as_str(),
+                    skill_resource: skill_resource.as_ref(),
+                    kind: SkillInvocationKind::Explicit,
+                })
+                .await;
+        }
     }
 
     let invocations = injected_skills
@@ -67,7 +152,7 @@ pub(crate) fn emit_explicit_skill_invocations(
         .map(|skill| SkillInvocation {
             skill_name: skill.name.clone(),
             location: SkillInvocationLocation::Host {
-                path: skill.path_to_skills_md.to_path_buf(),
+                path: skill.path_to_skills_md.clone(),
                 scope: skill.scope,
             },
             plugin_id: skill.plugin_id.clone(),
@@ -82,14 +167,16 @@ pub(crate) fn emit_explicit_skill_invocations(
 
 pub(crate) async fn maybe_emit_implicit_skill_invocation(
     sess: &Session,
-    turn_context: &TurnContext,
+    step_context: &crate::session::step_context::StepContext,
     command: &str,
     workdir: &PathUri,
     native_workdir: Option<&AbsolutePathBuf>,
     environment_id: &str,
 ) {
+    let turn_context = step_context.turn.as_ref();
     let Some(invocation) = detect_implicit_skill_invocation(
         turn_context.extension_data.as_ref(),
+        &step_context.extension_data,
         environment_id,
         command,
         workdir,
@@ -106,7 +193,7 @@ pub(crate) async fn maybe_emit_implicit_skill_invocation(
                 SkillScope::System => "system",
                 SkillScope::Admin => "admin",
             };
-            let skill_path = path.to_string_lossy().into_owned();
+            let skill_path = path.inferred_native_path_string();
             let seen_key = format!("{skill_scope}:{skill_path}:{skill_name}");
             (skill_path, seen_key)
         }
@@ -122,7 +209,27 @@ pub(crate) async fn maybe_emit_implicit_skill_invocation(
     if !inserted {
         return;
     }
+    turn_context
+        .session_telemetry
+        .skill_invocation(SkillInvocationEvent {
+            turn_id: &turn_context.sub_id,
+            skill_name: &skill_name,
+            scope: match &invocation.location {
+                SkillInvocationLocation::Host { scope, .. } => Some(*scope),
+                SkillInvocationLocation::Resource { scope, .. } => *scope,
+            },
+            plugin_id: invocation.plugin_id.as_deref(),
+            invocation_type: SkillInvocationType::Implicit,
+        });
     let skill_name_tag = sanitize_metric_tag_value(skill_name.as_str());
+    let plugin_id_tag =
+        sanitize_metric_tag_value(invocation.plugin_id.as_deref().unwrap_or("unattributed"));
+    let model_slug_tag = sanitize_metric_tag_value(turn_context.model_info().slug.as_str());
+    let reasoning_effort = turn_context.effective_reasoning_effort_for_tracing();
+    record_plugin_turn_usage(
+        turn_context.extension_data.as_ref(),
+        invocation.plugin_id.as_deref(),
+    );
 
     for contributor in sess.services.extensions.skill_invocation_contributors() {
         contributor
@@ -144,16 +251,20 @@ pub(crate) async fn maybe_emit_implicit_skill_invocation(
             ("status", "ok"),
             ("skill", skill_name_tag.as_str()),
             ("invoke_type", "implicit"),
+            ("plugin_id", plugin_id_tag.as_str()),
+            ("model_slug", model_slug_tag.as_str()),
+            ("reasoning_effort", reasoning_effort.as_str()),
         ],
     );
     sess.services
         .analytics_events_client
         .track_skill_invocations(
             build_track_events_context(
-                turn_context.model_info.slug.clone(),
+                turn_context.model_info().slug.clone(),
                 sess.thread_id.to_string(),
                 turn_context.sub_id.clone(),
                 turn_context.originator.clone(),
+                Some(turn_context.turn_metadata_state.clone()),
             ),
             vec![invocation],
         );

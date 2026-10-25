@@ -49,6 +49,42 @@ async fn remote_plugin_list_routes_the_complete_query_url() {
 }
 
 #[tokio::test]
+async fn recommended_plugins_requests_codex_suggestions_endpoint() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/backend-api/ps/plugins/suggested/codex"))
+        .and(query_param("scope", "GLOBAL"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "enabled": true,
+            "plugins": [],
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let (config, selected_urls) =
+        recording_remote_plugin_service_config(format!("{}/backend-api", server.uri()));
+    let auth = CodexAuth::create_dummy_chatgpt_auth_for_testing();
+
+    let mode = fetch_recommended_plugins(&config, Some(&auth))
+        .await
+        .expect("recommended plugin request should succeed");
+
+    assert_eq!(
+        mode,
+        RecommendedPluginsMode::Endpoint {
+            plugins: Vec::new(),
+        }
+    );
+    assert_eq!(
+        recorded_http_client_urls(&selected_urls),
+        vec![format!(
+            "{}/backend-api/ps/plugins/suggested/codex?scope=GLOBAL",
+            server.uri()
+        )]
+    );
+}
+
+#[tokio::test]
 async fn remote_installed_plugins_paginate_across_all_scopes_without_download_urls() {
     let server = MockServer::start().await;
     let installed_plugin = |scope: RemotePluginScope, id: &str, name: &str| {
@@ -126,12 +162,310 @@ async fn remote_installed_plugins_paginate_across_all_scopes_without_download_ur
     );
 }
 
+// Skipping display assets must survive pagination without requesting bundle downloads.
+#[tokio::test]
+async fn installed_plugins_skip_display_resolution_on_every_page() {
+    let server = MockServer::start().await;
+    for (cursor, next_cursor) in [(None, Some("next page/+")), (Some("next page/+"), None)] {
+        let mock = Mock::given(method("GET"))
+            .and(path("/backend-api/ps/plugins/installed"))
+            .and(query_param("includeDisplayAssets", "false"))
+            .and(query_param_is_missing("includeDownloadUrls"));
+        let mock = match cursor {
+            Some(cursor) => mock.and(query_param("pageToken", cursor)),
+            None => mock.and(query_param_is_missing("pageToken")),
+        };
+        mock.respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "plugins": [],
+            "pagination": {"next_page_token": next_cursor},
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    }
+    let (config, selected_urls) =
+        recording_remote_plugin_service_config(format!("{}/backend-api", server.uri()));
+    let auth = CodexAuth::create_dummy_chatgpt_auth_for_testing();
+
+    let plugins = fetch_remote_installed_plugins_with_display_assets(
+        &config,
+        Some(&auth),
+        InstalledPluginDisplayAssets::Skip,
+    )
+    .await
+    .expect("runtime metadata request succeeds");
+
+    assert_eq!(plugins, Vec::new());
+    assert_eq!(
+        recorded_http_client_urls(&selected_urls),
+        vec![
+            format!(
+                "{}/backend-api/ps/plugins/installed?limit=200&includeDisplayAssets=false",
+                server.uri()
+            ),
+            format!(
+                "{}/backend-api/ps/plugins/installed?limit=200&includeDisplayAssets=false&pageToken=next+page%2F%2B",
+                server.uri()
+            ),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn remote_installed_plugins_reject_cyclic_cursors() {
+    let server = MockServer::start().await;
+    for (cursor, next_cursor) in [
+        (None, "cursor-a"),
+        (Some("cursor-a"), "cursor-b"),
+        (Some("cursor-b"), "cursor-a"),
+    ] {
+        let mock = Mock::given(method("GET")).and(path("/backend-api/ps/plugins/installed"));
+        let mock = match cursor {
+            Some(cursor) => mock.and(query_param("pageToken", cursor)),
+            None => mock.and(query_param_is_missing("pageToken")),
+        };
+        mock.respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "plugins": [],
+            "pagination": {"next_page_token": next_cursor},
+        })))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    }
+    let (config, _) =
+        recording_remote_plugin_service_config(format!("{}/backend-api", server.uri()));
+    let auth = CodexAuth::create_dummy_chatgpt_auth_for_testing();
+
+    let error = fetch_remote_installed_plugins(&config, Some(&auth))
+        .await
+        .expect_err("a cursor cycle must not produce an installed inventory");
+
+    assert!(matches!(
+        error,
+        RemotePluginCatalogError::UnexpectedResponse(_)
+    ));
+}
+
+#[tokio::test]
+async fn remote_installed_plugins_require_a_complete_inventory_within_the_page_limit() {
+    for complete in [false, true] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/backend-api/ps/plugins/installed"))
+            .respond_with(move |request: &wiremock::Request| {
+                let page = request
+                    .url
+                    .query_pairs()
+                    .find(|(name, _)| name == "pageToken")
+                    .map_or(0, |(_, value)| value.parse::<usize>().unwrap());
+                let next_cursor = (!complete || page + 1 < MAX_REMOTE_INSTALLED_PLUGIN_PAGES)
+                    .then(|| (page + 1).to_string());
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "plugins": [],
+                    "pagination": {"next_page_token": next_cursor},
+                }))
+            })
+            .up_to_n_times(MAX_REMOTE_INSTALLED_PLUGIN_PAGES as u64)
+            .expect(MAX_REMOTE_INSTALLED_PLUGIN_PAGES as u64)
+            .mount(&server)
+            .await;
+        let (config, _) =
+            recording_remote_plugin_service_config(format!("{}/backend-api", server.uri()));
+        let auth = CodexAuth::create_dummy_chatgpt_auth_for_testing();
+
+        let result = fetch_remote_installed_plugins(&config, Some(&auth)).await;
+
+        if complete {
+            assert_eq!(
+                result.expect("the last permitted page can complete the inventory"),
+                Vec::new()
+            );
+        } else {
+            assert!(matches!(
+                result,
+                Err(RemotePluginCatalogError::UnexpectedResponse(_))
+            ));
+        }
+    }
+}
+
+#[tokio::test]
+async fn remote_installed_plugins_timeout_cancels_a_late_page_after_successful_pages() {
+    let server = MockServer::start().await;
+    let request_started = Arc::new(tokio::sync::Notify::new());
+    let started = Arc::clone(&request_started);
+    let (release_response, released) = std::sync::mpsc::channel();
+    let released = std::sync::Mutex::new(released);
+    Mock::given(method("GET"))
+        .and(path("/backend-api/ps/plugins/installed"))
+        .respond_with(move |request: &wiremock::Request| {
+            let page = request
+                .url
+                .query_pairs()
+                .find(|(name, _)| name == "pageToken")
+                .map_or(0, |(_, value)| value.parse::<usize>().unwrap());
+            started.notify_one();
+            // Wiremock serves requests on its own runtime. Dropping the sender also releases it.
+            let _ = released.lock().unwrap().recv();
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "plugins": [],
+                "pagination": {"next_page_token": (page + 1).to_string()},
+            }))
+        })
+        .up_to_n_times(3)
+        .expect(3)
+        .mount(&server)
+        .await;
+    let (config, _) =
+        recording_remote_plugin_service_config(format!("{}/backend-api", server.uri()));
+    let auth = CodexAuth::create_dummy_chatgpt_auth_for_testing();
+    let fetch = fetch_remote_installed_plugins(&config, Some(&auth));
+    tokio::pin!(fetch);
+
+    // Each page stays below the individual request timeout, but together exceeds the fetch budget.
+    // Keep time running during socket I/O so Tokio cannot auto-advance past a response in flight.
+    for _ in 0..2 {
+        tokio::select! {
+            _ = request_started.notified() => {}
+            result = fetch.as_mut() => panic!("inventory fetch finished before its next page: {result:?}"),
+        }
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(21)).await;
+        tokio::time::resume();
+        release_response.send(()).unwrap();
+    }
+    tokio::select! {
+        _ = request_started.notified() => {}
+        result = fetch.as_mut() => panic!("inventory fetch finished before its late page: {result:?}"),
+    }
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(21)).await;
+    let result = fetch.await;
+    tokio::time::resume();
+    drop(release_response);
+
+    assert!(matches!(
+        result,
+        Err(RemotePluginCatalogError::InstalledPluginsFetchTimeout)
+    ));
+}
+
+#[tokio::test]
+async fn remote_catalog_cache_modes_control_refresh_and_persist_fetched_results() {
+    let server = MockServer::start().await;
+    let plugin = directory_plugin("plugin-gmail", "gmail");
+    Mock::given(method("GET"))
+        .and(path("/backend-api/ps/plugins/list"))
+        .and(query_param("scope", "GLOBAL"))
+        .and(query_param_is_missing("collection"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "plugins": [plugin],
+            "pagination": {"next_page_token": null},
+        })))
+        .expect(3)
+        .mount(&server)
+        .await;
+    let codex_home = tempfile::tempdir().expect("create codex home");
+    let (config, selected_urls) =
+        recording_remote_plugin_service_config(format!("{}/backend-api", server.uri()));
+    let auth = CodexAuth::create_dummy_chatgpt_auth_for_testing();
+
+    for (mode, expire_cache, expected_refresh_needed, expected_cache_used) in [
+        (
+            RemotePluginCatalogCacheMode::PreferFreshCache,
+            false,
+            false,
+            false,
+        ),
+        (
+            RemotePluginCatalogCacheMode::PreferFreshCache,
+            false,
+            false,
+            true,
+        ),
+        (RemotePluginCatalogCacheMode::PreferCache, true, true, true),
+        (
+            RemotePluginCatalogCacheMode::PreferFreshCache,
+            false,
+            false,
+            false,
+        ),
+        (
+            RemotePluginCatalogCacheMode::ForceRefetch,
+            false,
+            false,
+            false,
+        ),
+    ] {
+        if expire_cache {
+            let cache_path =
+                std::fs::read_dir(codex_home.path().join("cache/remote_plugin_catalog"))
+                    .expect("read catalog cache directory")
+                    .next()
+                    .expect("catalog cache exists")
+                    .expect("read cache entry")
+                    .path();
+            let mut cached: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&cache_path).expect("read cache"))
+                    .expect("decode cache");
+            cached["fetched_at"] = serde_json::json!("2000-01-01T00:00:00Z");
+            std::fs::write(
+                cache_path,
+                serde_json::to_vec(&cached).expect("encode cache"),
+            )
+            .expect("expire catalog cache");
+        }
+
+        let outcome = fetch_directory_plugins_for_scope_with_cache(
+            Some(codex_home.path()),
+            &config,
+            &auth,
+            RemotePluginScope::Global,
+            /*collection*/ None,
+            mode,
+        )
+        .await
+        .expect("fetch directory plugins");
+        assert_eq!(
+            (
+                outcome.plugins,
+                outcome.cache_refresh_needed,
+                outcome.catalog_cache_used,
+            ),
+            (
+                vec![plugin.clone()],
+                expected_refresh_needed,
+                expected_cache_used,
+            ),
+        );
+    }
+
+    assert_eq!(
+        recorded_http_client_urls(&selected_urls),
+        vec![
+            format!(
+                "{}/backend-api/ps/plugins/list?scope=GLOBAL&limit=200",
+                server.uri()
+            );
+            3
+        ],
+    );
+    assert!(has_fresh_cached_remote_plugin_catalog(
+        codex_home.path(),
+        &config,
+        Some(&auth),
+        RemotePluginScope::Global,
+    ));
+}
+
 #[test]
-fn cached_remote_plugin_catalog_scopes_returns_existing_scopes() {
+fn catalog_cache_invalidation_clears_global_collections_and_preserves_other_scopes() {
     let codex_home = tempfile::tempdir().expect("create codex home");
     let config = RemotePluginServiceConfig::new(
         "https://chatgpt.com/backend-api".to_string(),
         crate::test_support::test_http_client_factory(),
+        /*product_sku*/ None,
     );
     let auth = CodexAuth::create_dummy_chatgpt_auth_for_testing();
     for scope in [RemotePluginScope::Global, RemotePluginScope::Workspace] {
@@ -140,6 +474,7 @@ fn cached_remote_plugin_catalog_scopes_returns_existing_scopes() {
             &config,
             &auth,
             scope,
+            /*collection*/ None,
             &[],
         );
     }
@@ -147,6 +482,36 @@ fn cached_remote_plugin_catalog_scopes_returns_existing_scopes() {
     assert_eq!(
         cached_remote_plugin_catalog_scopes(codex_home.path(), &config, Some(&auth)),
         BTreeSet::from([RemotePluginScope::Global, RemotePluginScope::Workspace])
+    );
+    catalog_cache::write_cached_directory_plugins(
+        codex_home.path(),
+        &config,
+        &auth,
+        RemotePluginScope::Global,
+        Some(OPENAI_CURATED_REMOTE_COLLECTION_KEY),
+        &[],
+    );
+
+    invalidate_cached_remote_plugin_catalog_scopes(
+        codex_home.path(),
+        &config,
+        Some(&auth),
+        &[RemotePluginScope::Global],
+    );
+
+    assert_eq!(
+        cached_remote_plugin_catalog_scopes(codex_home.path(), &config, Some(&auth)),
+        BTreeSet::from([RemotePluginScope::Workspace]),
+    );
+    assert!(
+        catalog_cache::load_cached_directory_plugins(
+            codex_home.path(),
+            &config,
+            &auth,
+            RemotePluginScope::Global,
+            Some(OPENAI_CURATED_REMOTE_COLLECTION_KEY),
+        )
+        .is_none()
     );
 }
 
@@ -421,6 +786,7 @@ fn workspace_share_context_preserves_publish_capability() {
 
 fn directory_plugin(id: &str, name: &str) -> RemotePluginDirectoryItem {
     RemotePluginDirectoryItem {
+        canonical_app_id: None,
         id: id.to_string(),
         name: name.to_string(),
         scope: RemotePluginScope::Global,
@@ -464,6 +830,7 @@ fn directory_plugin(id: &str, name: &str) -> RemotePluginDirectoryItem {
                 screenshot_urls: Vec::new(),
             },
             skills: Vec::new(),
+            onboarding_skill_name: None,
             mcp_servers: Vec::new(),
             scheduled_tasks: None,
         },
@@ -483,16 +850,11 @@ fn remote_plugin_interface_maps_dark_logo_url() {
         Some("https://example.com/linear/logo-dark.png".to_string())
     );
 }
-fn item(name: &str, display_name: &str) -> RecommendedPluginItem {
+fn item(name: &str) -> RecommendedPluginItem {
     RecommendedPluginItem {
         id: format!("plugin_{name}"),
         name: name.to_string(),
-        status: None,
-        installation_policy: None,
-        release: RecommendedPluginRelease {
-            display_name: display_name.to_string(),
-            app_ids: Vec::new(),
-        },
+        display_name: name.to_string(),
     }
 }
 
@@ -500,25 +862,13 @@ fn item(name: &str, display_name: &str) -> RecommendedPluginItem {
 fn recommended_plugins_enabled_flag_selects_endpoint_or_legacy_mode() {
     let disabled: RecommendedPluginsResponse = serde_json::from_value(serde_json::json!({
         "enabled": false,
-        "plugins": [{"id": "plugin_github", "name": "github", "release": {"display_name": "GitHub"}}]
+        "plugins": [{"id": "plugin_github", "name": "github", "display_name": "GitHub"}]
     }))
     .expect("response should deserialize");
     assert_eq!(
         recommended_plugins_mode(disabled),
         RecommendedPluginsMode::Legacy
     );
-
-    for response in [
-        serde_json::json!({"plugins": []}),
-        serde_json::json!({"enabled": null, "plugins": []}),
-    ] {
-        let response: RecommendedPluginsResponse =
-            serde_json::from_value(response).expect("response should deserialize");
-        assert_eq!(
-            recommended_plugins_mode(response),
-            RecommendedPluginsMode::Legacy
-        );
-    }
 
     let enabled: RecommendedPluginsResponse = serde_json::from_value(serde_json::json!({
         "enabled": true,
@@ -537,10 +887,7 @@ fn recommended_plugins_enabled_flag_selects_endpoint_or_legacy_mode() {
 fn recommended_plugins_require_remote_install_identity() {
     let response = serde_json::from_value::<RecommendedPluginsResponse>(serde_json::json!({
         "enabled": true,
-        "plugins": [{
-            "name": "github",
-            "release": {"display_name": "GitHub"}
-        }]
+        "plugins": [{"name": "github", "display_name": "GitHub"}]
     }));
 
     assert!(response.is_err());
@@ -550,33 +897,13 @@ fn recommended_plugins_require_remote_install_identity() {
 fn recommended_plugins_are_validated_deduplicated_sorted_and_capped() {
     let mut plugins = (0..=52)
         .rev()
-        .map(|index| item(&format!("plugin-{index:02}"), &format!("Plugin {index:02}")))
+        .map(|index| item(&format!("plugin-{index:02}")))
         .collect::<Vec<_>>();
-    plugins.push(item("plugin-00", "Duplicate"));
-    plugins.push(item("not/a/plugin", "Invalid"));
-    plugins.push(RecommendedPluginItem {
-        id: "plugin_disabled".to_string(),
-        name: "disabled".to_string(),
-        status: Some(PluginAvailability::DisabledByAdmin),
-        installation_policy: Some(PluginInstallPolicy::Available),
-        release: RecommendedPluginRelease {
-            display_name: "Disabled".to_string(),
-            app_ids: Vec::new(),
-        },
-    });
-    plugins.push(RecommendedPluginItem {
-        id: "plugin_not_available".to_string(),
-        name: "not-available".to_string(),
-        status: Some(PluginAvailability::Available),
-        installation_policy: Some(PluginInstallPolicy::NotAvailable),
-        release: RecommendedPluginRelease {
-            display_name: "Not Available".to_string(),
-            app_ids: Vec::new(),
-        },
-    });
+    plugins.push(item("plugin-00"));
+    plugins.push(item("not/a/plugin"));
 
     let mode = recommended_plugins_mode(RecommendedPluginsResponse {
-        enabled: Some(true),
+        enabled: true,
         plugins,
     });
     let RecommendedPluginsMode::Endpoint { plugins } = mode else {
@@ -589,8 +916,7 @@ fn recommended_plugins_are_validated_deduplicated_sorted_and_capped() {
         Some(&RecommendedPlugin {
             config_id: "plugin-00@openai-curated-remote".to_string(),
             remote_plugin_id: "plugin_plugin-00".to_string(),
-            display_name: "Plugin 00".to_string(),
-            app_connector_ids: Vec::new(),
+            display_name: "plugin-00".to_string(),
         })
     );
     assert_eq!(
@@ -598,8 +924,7 @@ fn recommended_plugins_are_validated_deduplicated_sorted_and_capped() {
         Some(&RecommendedPlugin {
             config_id: "plugin-49@openai-curated-remote".to_string(),
             remote_plugin_id: "plugin_plugin-49".to_string(),
-            display_name: "Plugin 49".to_string(),
-            app_connector_ids: Vec::new(),
+            display_name: "plugin-49".to_string(),
         })
     );
 }
@@ -609,55 +934,56 @@ fn recommended_plugins_bound_model_visible_fields() {
     let overlong_name = "n".repeat(MAX_RECOMMENDED_PLUGIN_NAME_LEN + 1);
     let overlong_display_name = "D".repeat(MAX_RECOMMENDED_PLUGIN_DISPLAY_NAME_LEN + 1);
     let mode = recommended_plugins_mode(RecommendedPluginsResponse {
-        enabled: Some(true),
+        enabled: true,
         plugins: vec![
-            item(&overlong_name, "Ignored"),
-            item("bounded", &overlong_display_name),
+            item(&overlong_name),
+            RecommendedPluginItem {
+                id: "plugin_bounded".to_string(),
+                name: "bounded".to_string(),
+                display_name: overlong_display_name,
+            },
+            RecommendedPluginItem {
+                id: "plugin_fallback".to_string(),
+                name: "fallback".to_string(),
+                display_name: String::new(),
+            },
         ],
     });
 
     assert_eq!(
         mode,
         RecommendedPluginsMode::Endpoint {
-            plugins: vec![RecommendedPlugin {
-                config_id: "bounded@openai-curated-remote".to_string(),
-                remote_plugin_id: "plugin_bounded".to_string(),
-                display_name: "D".repeat(MAX_RECOMMENDED_PLUGIN_DISPLAY_NAME_LEN),
-                app_connector_ids: Vec::new(),
-            }],
+            plugins: vec![
+                RecommendedPlugin {
+                    config_id: "bounded@openai-curated-remote".to_string(),
+                    remote_plugin_id: "plugin_bounded".to_string(),
+                    display_name: "D".repeat(MAX_RECOMMENDED_PLUGIN_DISPLAY_NAME_LEN),
+                },
+                RecommendedPlugin {
+                    config_id: "fallback@openai-curated-remote".to_string(),
+                    remote_plugin_id: "plugin_fallback".to_string(),
+                    display_name: "fallback".to_string(),
+                },
+            ],
         }
     );
 }
 
 #[test]
-fn recommended_plugins_preserve_install_identity_and_normalize_app_ids() {
-    let mode = recommended_plugins_mode(RecommendedPluginsResponse {
-        enabled: Some(true),
-        plugins: vec![RecommendedPluginItem {
-            id: "plugin_connector_sample".to_string(),
-            name: "sample".to_string(),
-            status: Some(PluginAvailability::Available),
-            installation_policy: Some(PluginInstallPolicy::Available),
-            release: RecommendedPluginRelease {
-                display_name: "Sample".to_string(),
-                app_ids: vec![
-                    "connector_one".to_string(),
-                    String::new(),
-                    "connector_two".to_string(),
-                    "connector_one".to_string(),
-                ],
-            },
-        }],
-    });
+fn recommended_plugins_accept_codex_suggestion_items() {
+    let response: RecommendedPluginsResponse = serde_json::from_value(serde_json::json!({
+        "enabled": true,
+        "plugins": [{"id": "plugin_box", "name": "box", "display_name": "Box"}]
+    }))
+    .expect("compact response should deserialize");
 
     assert_eq!(
-        mode,
+        recommended_plugins_mode(response),
         RecommendedPluginsMode::Endpoint {
             plugins: vec![RecommendedPlugin {
-                config_id: "sample@openai-curated-remote".to_string(),
-                remote_plugin_id: "plugin_connector_sample".to_string(),
-                display_name: "Sample".to_string(),
-                app_connector_ids: vec!["connector_one".to_string(), "connector_two".to_string(),],
+                config_id: "box@openai-curated-remote".to_string(),
+                remote_plugin_id: "plugin_box".to_string(),
+                display_name: "Box".to_string(),
             }],
         }
     );
@@ -666,16 +992,11 @@ fn recommended_plugins_preserve_install_identity_and_normalize_app_ids() {
 #[test]
 fn recommended_plugins_ignore_invalid_remote_plugin_ids() {
     let mode = recommended_plugins_mode(RecommendedPluginsResponse {
-        enabled: Some(true),
+        enabled: true,
         plugins: vec![RecommendedPluginItem {
             id: "not/a/plugin".to_string(),
             name: "sample".to_string(),
-            status: None,
-            installation_policy: None,
-            release: RecommendedPluginRelease {
-                display_name: "Sample".to_string(),
-                app_ids: Vec::new(),
-            },
+            display_name: "Sample".to_string(),
         }],
     });
 

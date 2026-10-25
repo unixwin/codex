@@ -13,9 +13,11 @@ use crate::tools::sandboxing::Sandboxable;
 use crate::tools::sandboxing::ToolCtx;
 use crate::tools::sandboxing::ToolError;
 use crate::tools::sandboxing::ToolRuntime;
-use crate::tools::sandboxing::executor_windows_sandbox_level;
+use crate::tools::sandboxing::executor_windows_sandbox_selection;
 use codex_apply_patch::AppliedPatchDelta;
+use codex_apply_patch::AppliedPatchFileChange;
 use codex_apply_patch::ApplyPatchAction;
+use codex_apply_patch::ApplyPatchOptions;
 use codex_exec_server::FileSystemSandboxContext;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::SandboxErr;
@@ -74,7 +76,7 @@ impl ApplyPatchRuntime {
     fn build_approval_action(req: &ApplyPatchRequest, call_id: &str) -> ApprovalAction {
         ApprovalAction::ApplyPatch {
             id: call_id.to_string(),
-            environment_id: req.turn_environment.environment_id.clone(),
+            environment_id: req.turn_environment.selection.environment_id.clone(),
             cwd: req.action.cwd.clone(),
             files: req.file_paths.clone(),
             patch: req.action.patch.clone(),
@@ -96,14 +98,17 @@ impl ApplyPatchRuntime {
             req.additional_permissions.as_ref(),
         );
         Some(FileSystemSandboxContext {
-            permissions: permissions.into(),
-            cwd: Some(attempt.sandbox_cwd.clone()),
+            sandbox_override: attempt.sandbox_override,
+            permissions,
+            cwd: attempt.sandbox_cwd.clone(),
             workspace_roots: attempt.workspace_roots.to_vec(),
-            windows_sandbox_level: executor_windows_sandbox_level(
+            user_home_dir: req.turn_environment.user_home_dir.clone(),
+            temporary_directories: None,
+            windows_sandbox_selection: executor_windows_sandbox_selection(
+                attempt.windows_sandbox_type,
                 attempt.windows_sandbox_level,
                 attempt.sandbox_cwd,
             ),
-            windows_sandbox_private_desktop: attempt.windows_sandbox_private_desktop,
             windows_sandbox_proxy_settings_mode: None,
             use_legacy_landlock: attempt.use_legacy_landlock,
         })
@@ -166,16 +171,25 @@ impl ToolRuntime<ApplyPatchRequest, ApplyPatchRuntimeOutput> for ApplyPatchRunti
         &mut self,
         req: &ApplyPatchRequest,
         attempt: &SandboxAttempt<'_>,
-        _ctx: &ToolCtx,
+        ctx: &ToolCtx,
     ) -> Result<ApplyPatchRuntimeOutput, ToolError> {
         let started_at = Instant::now();
         let fs = req.turn_environment.environment.get_filesystem();
         let sandbox = Self::file_system_sandbox_context_for_attempt(req, attempt);
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
-        let result = codex_apply_patch::apply_patch_with_mode(
+        let result = codex_apply_patch::apply_patch_with_options(
             &req.action.patch,
-            req.action.update_file_mode(),
+            ApplyPatchOptions {
+                // Only reject links when an otherwise-required sandbox was bypassed.
+                // Executor-managed sandboxes can have SandboxType::None.
+                follow_symlinks: attempt.sandbox_requested
+                    || !attempt.manager.should_sandbox(
+                        attempt.permissions,
+                        self.sandbox_preference(),
+                        attempt.enforce_managed_network,
+                    ),
+            },
             &req.action.cwd,
             &mut stdout,
             &mut stderr,
@@ -191,6 +205,28 @@ impl ToolRuntime<ApplyPatchRequest, ApplyPatchRuntimeOutput> for ApplyPatchRunti
             Ok(delta) => delta,
             Err(failure) => failure.into_parts().1,
         };
+        // Count committed paths, including changes made before a later patch failure.
+        for change in delta.changes() {
+            let move_path = match &change.change {
+                AppliedPatchFileChange::Update { move_path, .. } => move_path.as_ref(),
+                AppliedPatchFileChange::Add { .. } | AppliedPatchFileChange::Delete { .. } => None,
+            };
+            for path in
+                std::iter::once(&change.path).chain(move_path.filter(|path| *path != &change.path))
+            {
+                if let Some(filename @ ("agents.md" | "agents.override.md")) = path
+                    .basename()
+                    .map(|name| name.to_ascii_lowercase())
+                    .as_deref()
+                {
+                    ctx.step_context.session_telemetry.counter(
+                        "codex.agents_md.edit",
+                        /*inc*/ 1,
+                        &[("filename", filename)],
+                    );
+                }
+            }
+        }
         self.committed_delta.append(delta);
         let output = ExecToolCallOutput {
             exit_code,

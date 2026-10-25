@@ -1,21 +1,79 @@
 use super::*;
 use crate::MAX_QUEUE_ITEMS;
 use crate::QueuedUserSubmissionRecord;
+use crate::sqlite::SqlitePoolWriteExt;
+use crate::sqlite::SqliteWriteQueryExt;
+use sqlx::Connection;
+use tokio::sync::Mutex;
 use uuid::Uuid;
 
 /// SQLite-backed persistence for durable, thread-scoped user messages.
 #[derive(Clone)]
 pub struct SqliteQueueStore {
     pool: Arc<SqlitePool>,
+    change_version_connection: Arc<Mutex<Option<SqliteConnection>>>,
 }
 
 impl SqliteQueueStore {
     pub(crate) fn new(pool: Arc<SqlitePool>) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            change_version_connection: Arc::new(Mutex::new(None)),
+        }
     }
 
     pub(crate) async fn close(&self) {
+        let connection = self.change_version_connection.lock().await.take();
+        if let Some(connection) = connection
+            && let Err(error) = connection.close().await
+        {
+            tracing::warn!(%error, "failed to close queue change-version connection");
+        }
         self.pool.close().await;
+    }
+
+    /// Observe queue-database commits through one stable SQLite connection.
+    pub async fn change_version(&self) -> anyhow::Result<i64> {
+        let mut connection = Arc::clone(&self.change_version_connection)
+            .lock_owned()
+            .await;
+        if connection.is_none() {
+            *connection = Some(self.pool.acquire().await?.detach());
+        }
+        let Some(connection) = connection.as_mut() else {
+            unreachable!("queue change-version connection was initialized");
+        };
+        Ok(sqlx::query_scalar("PRAGMA data_version")
+            .fetch_one(connection)
+            .await?)
+    }
+
+    /// Return changed revisions only for the supplied loaded thread IDs.
+    pub async fn changes_since(
+        &self,
+        revision: i64,
+        thread_ids: &[ThreadId],
+    ) -> anyhow::Result<Vec<(ThreadId, i64)>> {
+        if thread_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut query = QueryBuilder::<Sqlite>::new(
+            "SELECT thread_id, revision FROM queued_thread_revisions WHERE revision > ",
+        );
+        query.push_bind(revision).push(" AND thread_id IN (");
+        let mut separated = query.separated(", ");
+        for thread_id in thread_ids {
+            separated.push_bind(thread_id.to_string());
+        }
+        separated.push_unseparated(") ORDER BY revision");
+        let rows = query
+            .build_query_as::<(String, i64)>()
+            .fetch_all(self.pool.as_ref())
+            .await?;
+        rows.into_iter()
+            .map(|(thread_id, revision)| Ok((ThreadId::try_from(thread_id)?, revision)))
+            .collect()
     }
 
     pub async fn enqueue(
@@ -43,7 +101,7 @@ impl SqliteQueueStore {
         .bind(now_ms)
         .bind(thread_id.to_string())
         .bind(i64::try_from(MAX_QUEUE_ITEMS)?)
-        .fetch_one(self.pool.as_ref())
+        .fetch_one_write(self.pool.as_ref())
         .await?;
         QueuedUserSubmissionRecord::try_from_row(&row)
     }
@@ -86,7 +144,7 @@ impl SqliteQueueStore {
         .bind(datetime_to_epoch_millis(Utc::now()))
         .bind(thread_id.to_string())
         .bind(item_id)
-        .fetch_optional(self.pool.as_ref())
+        .fetch_optional_write(self.pool.as_ref())
         .await?;
         row.as_ref()
             .map(QueuedUserSubmissionRecord::try_from_row)
@@ -98,7 +156,7 @@ impl SqliteQueueStore {
             sqlx::query("DELETE FROM queued_items WHERE thread_id = ? AND id = ?")
                 .bind(thread_id.to_string())
                 .bind(item_id)
-                .execute(self.pool.as_ref())
+                .execute_with_busy_retry(self.pool.as_ref())
                 .await?
                 .rows_affected()
                 > 0,
@@ -106,7 +164,7 @@ impl SqliteQueueStore {
     }
 
     pub async fn reorder(&self, thread_id: ThreadId, ordered_ids: &[String]) -> anyhow::Result<()> {
-        let mut transaction = self.pool.begin().await?;
+        let mut transaction = self.pool.begin_immediate().await?;
         let rows: Vec<(String, i64)> = sqlx::query_as(
             "SELECT id, queue_order FROM queued_items
              WHERE thread_id = ? ORDER BY queue_order",
@@ -122,7 +180,7 @@ impl SqliteQueueStore {
             transaction.rollback().await?;
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "queue reorder must include every queued item exactly once",
+                "queue reorder must include every queued submission exactly once",
             )
             .into());
         }
@@ -147,7 +205,7 @@ impl SqliteQueueStore {
     pub(crate) async fn delete_thread_queue(&self, thread_id: ThreadId) -> anyhow::Result<bool> {
         Ok(sqlx::query("DELETE FROM queued_items WHERE thread_id = ?")
             .bind(thread_id.to_string())
-            .execute(self.pool.as_ref())
+            .execute_with_busy_retry(self.pool.as_ref())
             .await?
             .rows_affected()
             > 0)

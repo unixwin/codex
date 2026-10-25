@@ -1,14 +1,20 @@
 use codex_core::CodexThread;
 use codex_core::REVIEW_PROMPT;
+use codex_core::TurnInputRequest;
 use codex_core::config::Config;
 use codex_core::config::Constrained;
 use codex_core::find_thread_path_by_id_str;
 use codex_exec_server::CreateDirectoryOptions;
 use codex_features::Feature;
 use codex_history::RolloutItem;
-use codex_history::RolloutLine;
+use codex_login::CodexAuth;
 use codex_protocol::config_types::ApprovalsReviewer;
+use codex_protocol::config_types::CollaborationMode;
+use codex_protocol::config_types::ModeKind;
+use codex_protocol::config_types::Personality;
+use codex_protocol::config_types::ReasoningSummary;
 use codex_protocol::config_types::ServiceTier;
+use codex_protocol::config_types::Settings;
 use codex_protocol::items::TurnItem;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::PermissionProfile;
@@ -29,7 +35,7 @@ use codex_protocol::protocol::ReviewOutputEvent;
 use codex_protocol::protocol::ReviewRequest;
 use codex_protocol::protocol::ReviewTarget;
 use codex_protocol::protocol::ThreadSettingsOverrides;
-use codex_protocol::protocol::TurnEnvironmentSelections;
+use codex_protocol::protocol::TurnEnvironmentRequests;
 use codex_protocol::review_format::render_review_output_text;
 use codex_protocol::user_input::UserInput;
 use core_test_support::PathBufExt;
@@ -38,7 +44,7 @@ use core_test_support::responses::ResponseMock;
 use core_test_support::responses::mount_sse_sequence;
 use core_test_support::responses::start_mock_server;
 use core_test_support::skip_if_no_network;
-use core_test_support::test_codex::local_selections;
+use core_test_support::test_codex::local_requests;
 use core_test_support::test_codex::test_codex;
 use core_test_support::wait_for_event;
 use pretty_assertions::assert_eq;
@@ -49,6 +55,7 @@ use tempfile::TempDir;
 use tokio::io::AsyncWriteExt as _;
 use uuid::Uuid;
 use wiremock::MockServer;
+use wiremock::ResponseTemplate;
 
 /// Verify that submitting `Op::Review` emits review item lifecycle,
 /// legacy review events, and TurnComplete when the model returns a structured review payload.
@@ -202,7 +209,7 @@ async fn review_op_emits_lifecycle_and_review_output() {
         .lines()
         .filter(|line| !line.trim().is_empty())
         .find_map(|line| {
-            let rollout_line: RolloutLine = serde_json::from_str(line).expect("rollout line");
+            let rollout_line = codex_rollout::parse_rollout_line(line).expect("rollout line");
             match rollout_line.item {
                 RolloutItem::SessionMeta(session_meta) => Some(session_meta.meta.id.to_string()),
                 _ => None,
@@ -226,7 +233,10 @@ async fn review_op_emits_lifecycle_and_review_output() {
         turn_metadata["parent_thread_id"].as_str(),
         Some(parent_thread_id.as_str())
     );
-    responses::assert_parent_turn(&request.body_json(), Some(review_turn_id.as_str()))
+    let request_body = request.body_json();
+    responses::assert_root_turn(&request_body, Some(review_turn_id.as_str()))
+        .expect("review request root turn metadata");
+    responses::assert_parent_turn(&request_body, Some(review_turn_id.as_str()))
         .expect("review request parent turn metadata");
 
     // Also verify that a user message with the header and a formatted finding
@@ -241,7 +251,7 @@ async fn review_op_emits_lifecycle_and_review_output() {
             continue;
         }
         let v: serde_json::Value = serde_json::from_str(line).expect("jsonl line");
-        let rl: RolloutLine = serde_json::from_value(v).expect("rollout line");
+        let rl = codex_rollout::decode_rollout_line(v).expect("rollout line");
         if let RolloutItem::ResponseItem(envelope) = rl.item
             && let ResponseItem::Message { role, content, .. } = envelope.item
         {
@@ -258,7 +268,7 @@ async fn review_op_emits_lifecycle_and_review_output() {
                 }
             } else if role == "assistant" {
                 for c in content {
-                    if let ContentItem::OutputText { text } = c {
+                    if let ContentItem::OutputText { text, .. } = c {
                         if text.contains("<user_action>") {
                             saw_assistant_xml = true;
                         }
@@ -286,6 +296,51 @@ async fn review_op_emits_lifecycle_and_review_output() {
 
     let _codex_home_guard = codex_home;
     server.verify().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_overload_preserves_lifecycle_order() {
+    skip_if_no_network!();
+
+    let server = start_mock_server().await;
+    responses::mount_response_once(
+        &server,
+        ResponseTemplate::new(503)
+            .set_body_json(serde_json::json!({ "error": { "code": "server_is_overloaded" } })),
+    )
+    .await;
+    let codex = new_conversation_for_server(&server, Arc::new(TempDir::new().unwrap()), |config| {
+        config.model_provider.request_max_retries = Some(0);
+        config.model_provider.stream_max_retries = Some(0);
+    })
+    .await;
+
+    codex
+        .submit(Op::Review {
+            review_request: ReviewRequest {
+                target: ReviewTarget::UncommittedChanges,
+                user_facing_hint: None,
+            },
+        })
+        .await
+        .unwrap();
+
+    let mut lifecycle = Vec::new();
+    loop {
+        let event = match wait_for_event(&codex, |_| true).await {
+            EventMsg::EnteredReviewMode(_) => "entered",
+            EventMsg::Error(_) => "error",
+            EventMsg::ExitedReviewMode(_) => "exited",
+            EventMsg::TurnComplete(_) => "complete",
+            _ => continue,
+        };
+        lifecycle.push(event);
+        if event == "complete" {
+            break;
+        }
+    }
+
+    assert_eq!(lifecycle, ["entered", "error", "exited", "complete"]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -572,6 +627,8 @@ async fn review_uses_updated_turn_permissions_and_approval_policy() {
 
     fn model_defaults(guidance_message: &str) -> ModelTokenBudgetConfig {
         ModelTokenBudgetConfig {
+            enabled: false,
+            use_history_notes_extension: false,
             reminder_threshold_tokens: 6_144,
             reminder_message_template: "Reminder: {n_remaining} tokens remain.".to_string(),
             guidance_message: guidance_message.to_string(),
@@ -624,6 +681,10 @@ async fn review_uses_updated_turn_permissions_and_approval_policy() {
             config.service_tier = Some(ServiceTier::Fast.request_value().to_string());
             config
                 .features
+                .enable(Feature::FastMode)
+                .expect("enable FastMode");
+            config
+                .features
                 .enable(Feature::TokenBudget)
                 .expect("token budget should be available");
             config.approvals_reviewer = ApprovalsReviewer::AutoReview;
@@ -647,7 +708,10 @@ async fn review_uses_updated_turn_permissions_and_approval_policy() {
     test.fs()
         .create_directory(
             &selection.cwd,
-            CreateDirectoryOptions { recursive: true },
+            CreateDirectoryOptions {
+                recursive: true,
+                follow_symlinks: true,
+            },
             /*sandbox*/ None,
         )
         .await
@@ -656,20 +720,29 @@ async fn review_uses_updated_turn_permissions_and_approval_policy() {
     core_test_support::submit_thread_settings(
         &codex,
         ThreadSettingsOverrides {
-            environments: Some(TurnEnvironmentSelections::new(
+            environments: Some(TurnEnvironmentRequests::new(
                 updated_cwd.clone(),
-                vec![selection],
+                vec![selection.into_request()],
             )),
             approval_policy: Some(AskForApproval::Never),
             approvals_reviewer: Some(ApprovalsReviewer::User),
             permission_profile: Some(PermissionProfile::Disabled),
-            effort: Some(Some(ReasoningEffort::XHigh)),
+            personality: Some(Personality::Friendly),
+            collaboration_mode: Some(CollaborationMode {
+                mode: ModeKind::Plan,
+                settings: Settings {
+                    model: "gpt-5.2".to_string(),
+                    reasoning_effort: Some(ReasoningEffort::XHigh),
+                    developer_instructions: Some("Parent planning instructions".to_string()),
+                },
+            }),
             ..Default::default()
         },
     )
     .await
     .expect("updated thread permissions should be accepted");
 
+    let stored_settings = codex.thread_settings_snapshot().await;
     codex
         .submit(Op::Review {
             review_request: ReviewRequest {
@@ -683,6 +756,7 @@ async fn review_uses_updated_turn_permissions_and_approval_policy() {
         .expect("review should start");
     wait_for_event(&codex, |event| matches!(event, EventMsg::TurnComplete(_))).await;
 
+    assert_eq!(codex.thread_settings_snapshot().await, stored_settings);
     let request = request_log.single_request();
     assert_eq!(request.body_json()["reasoning"]["effort"], "medium");
     assert_eq!(
@@ -734,8 +808,8 @@ async fn review_uses_updated_turn_permissions_and_approval_policy() {
     let review_session_cwd = review_rollout
         .lines()
         .find_map(|line| {
-            let rollout_line: RolloutLine =
-                serde_json::from_str(line).expect("review rollout line should be valid");
+            let rollout_line = codex_rollout::parse_rollout_line(line)
+                .expect("review rollout line should be valid");
             match rollout_line.item {
                 RolloutItem::SessionMeta(session_meta) => Some(session_meta.meta.cwd),
                 _ => None,
@@ -743,21 +817,163 @@ async fn review_uses_updated_turn_permissions_and_approval_policy() {
         })
         .expect("review rollout should contain session metadata");
     assert_eq!(review_session_cwd, updated_cwd.as_path());
-    let review_approvals_reviewer = review_rollout
+    let review_context = review_rollout
         .lines()
         .filter_map(|line| {
-            let rollout_line: RolloutLine =
-                serde_json::from_str(line).expect("review rollout line should be valid");
+            let rollout_line = codex_rollout::parse_rollout_line(line)
+                .expect("review rollout line should be valid");
             match rollout_line.item {
-                RolloutItem::TurnContext(turn_context) => turn_context.approvals_reviewer,
+                RolloutItem::TurnContext(turn_context) => Some(turn_context),
                 _ => None,
             }
         })
-        .next_back();
-    assert_eq!(review_approvals_reviewer, Some(ApprovalsReviewer::User));
+        .next_back()
+        .expect("review rollout should contain turn context");
+    assert_eq!(
+        review_context.approvals_reviewer,
+        Some(ApprovalsReviewer::User)
+    );
+    // The review delegate still starts in its own default mode, not the parent's Plan mode.
+    assert_eq!(
+        review_context.collaboration_mode,
+        Some(CollaborationMode {
+            mode: ModeKind::Default,
+            settings: Settings {
+                model: "gpt-5.4".to_string(),
+                reasoning_effort: Some(ReasoningEffort::Medium),
+                developer_instructions: None,
+            },
+        })
+    );
 
     let _codex_home_guard = codex_home;
     server.verify().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_preserves_flex_tier_when_fast_mode_disabled() -> anyhow::Result<()> {
+    skip_if_no_network!(Ok(()));
+    let (server, request_log) =
+        start_responses_server_with_sse(completed_sse(), /*expected_requests*/ 1).await;
+    let test = test_codex()
+        .with_model_info_override("gpt-5.4", |model| {
+            model.service_tiers = vec![ModelServiceTier {
+                id: ServiceTier::Flex.request_value().to_string(),
+                name: "Flex".to_string(),
+                description: "Flexible processing".to_string(),
+            }];
+        })
+        .with_config(|config| {
+            config
+                .features
+                .disable(Feature::FastMode)
+                .expect("disable FastMode");
+        })
+        .build_with_auto_env(&server)
+        .await?;
+    core_test_support::submit_thread_settings(
+        &test.codex,
+        ThreadSettingsOverrides {
+            service_tier: Some(Some(ServiceTier::Flex.request_value().to_string())),
+            ..Default::default()
+        },
+    )
+    .await?;
+    test.codex
+        .submit(Op::Review {
+            review_request: ReviewRequest {
+                target: ReviewTarget::Custom {
+                    instructions: "review the changes".to_string(),
+                },
+                user_facing_hint: None,
+            },
+        })
+        .await?;
+    wait_for_event(&test.codex, |event| {
+        matches!(event, EventMsg::TurnComplete(_))
+    })
+    .await;
+
+    assert_eq!(
+        test.codex
+            .thread_settings_snapshot()
+            .await
+            .service_tier
+            .as_deref(),
+        Some("flex")
+    );
+    assert_eq!(
+        request_log.single_request().body_json().get("service_tier"),
+        Some(&serde_json::json!("flex"))
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_resolves_inherited_summary_preferences() -> anyhow::Result<()> {
+    skip_if_no_network!(Ok(()));
+    let (server, request_log) =
+        start_responses_server_with_sse(completed_sse(), /*expected_requests*/ 2).await;
+    let test = test_codex()
+        .with_model_info_override("gpt-5.2", |model| {
+            model.default_reasoning_summary = ReasoningSummary::Auto;
+        })
+        .with_model_info_override("gpt-5.4", |model| {
+            model.default_reasoning_summary = ReasoningSummary::Detailed;
+        })
+        .with_model("gpt-5.2")
+        .with_config(|config| {
+            config.review_model = Some("gpt-5.4".to_string());
+            config.model_reasoning_summary = None;
+        })
+        .build_with_auto_env(&server)
+        .await?;
+
+    // First follow the review model's default, then use a preference updated on the thread.
+    for summary in [None, Some(ReasoningSummary::Concise)] {
+        if let Some(summary) = summary {
+            core_test_support::submit_thread_settings(
+                &test.codex,
+                ThreadSettingsOverrides {
+                    summary: Some(summary),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        }
+        let stored_settings = test.codex.thread_settings_snapshot().await;
+        test.codex
+            .submit(Op::Review {
+                review_request: ReviewRequest {
+                    target: ReviewTarget::Custom {
+                        instructions: "review the changes".to_string(),
+                    },
+                    user_facing_hint: None,
+                },
+            })
+            .await?;
+        wait_for_event(&test.codex, |event| {
+            matches!(event, EventMsg::TurnComplete(_))
+        })
+        .await;
+        assert_eq!(test.codex.thread_settings_snapshot().await, stored_settings);
+    }
+    let actual = request_log
+        .requests()
+        .iter()
+        .map(|request| {
+            let body = request.body_json();
+            serde_json::json!([body["model"], body["reasoning"]["summary"]])
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        actual,
+        vec![
+            serde_json::json!(["gpt-5.4", "detailed"]),
+            serde_json::json!(["gpt-5.4", "concise"]),
+        ]
+    );
+    Ok(())
 }
 
 /// Ensure that when a custom `review_model` is set in the config, the review
@@ -771,6 +987,7 @@ async fn review_uses_custom_review_model_from_config() {
     let codex_home = Arc::new(TempDir::new().unwrap());
     let test = test_codex()
         .with_home(Arc::clone(&codex_home))
+        .with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing())
         .with_config(|config| {
             config.model = Some("gpt-4.1".to_string());
             config.review_model = Some("custom-review-model".to_string());
@@ -780,6 +997,19 @@ async fn review_uses_custom_review_model_from_config() {
         .await
         .expect("custom review conversation should be created");
     let codex = Arc::clone(&test.codex);
+    std::fs::remove_file(codex_home.path().join("models_cache.json"))
+        .expect("initial empty model catalog should be cached");
+    let mut models = codex_models_manager::bundled_models_response()
+        .expect("bundled model catalog should parse");
+    let model = models
+        .models
+        .iter_mut()
+        .find(|model| model.slug == "gpt-5.6-sol")
+        .expect("bundled model should exist");
+    model.slug = "custom-review-model".to_string();
+    model.node_repl_auto_review_required = true;
+    model.node_repl_disabled = true;
+    let models_mock = responses::mount_models_once(&server, models).await;
 
     codex
         .submit(Op::Review {
@@ -813,13 +1043,22 @@ async fn review_uses_custom_review_model_from_config() {
     let body = request.body_json();
     assert_eq!(body["model"].as_str().unwrap(), "custom-review-model");
     assert_eq!(body["reasoning"]["effort"].as_str(), Some("max"));
+    let turn_metadata: serde_json::Value = serde_json::from_str(
+        &request
+            .header("x-codex-turn-metadata")
+            .expect("review request turn metadata"),
+    )
+    .expect("review request turn metadata json");
+    assert_eq!(turn_metadata["node_repl_auto_review_required"], true);
+    assert_eq!(turn_metadata["node_repl_disabled"], true);
+    assert_eq!(models_mock.requests().len(), 1);
 
     let _codex_home_guard = codex_home;
     server.verify().await;
 }
 
 /// Ensure that when `review_model` is not set in the config, the review request
-/// uses the session model.
+/// uses the session model without exposing disabled clock tools or reminders.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn review_uses_session_model_when_review_model_unset() {
     skip_if_no_network!();
@@ -832,7 +1071,7 @@ async fn review_uses_session_model_when_review_model_unset() {
         .with_config(|config| {
             config.model = Some("gpt-5.4".to_string());
             config.review_model = None;
-            config.model_reasoning_effort = Some(ReasoningEffort::Max);
+            config.model_reasoning_effort = Some(ReasoningEffort::Persistent);
         })
         .build_with_auto_env(&server)
         .await
@@ -868,7 +1107,12 @@ async fn review_uses_session_model_when_review_model_unset() {
     assert_eq!(request.path(), "/v1/responses");
     let body = request.body_json();
     assert_eq!(body["model"].as_str().unwrap(), "gpt-5.4");
-    assert_eq!(body["reasoning"]["effort"].as_str(), Some("max"));
+    assert_eq!(body["reasoning"]["effort"].as_str(), Some("disabled"));
+    assert_eq!(
+        ["curr_time", "sleep"].map(|name| request.tool_by_name("clock", name).is_some()),
+        [false, false]
+    );
+    assert!(!request.has_content_kinds(&["current_time.reminder"]));
 
     let _codex_home_guard = codex_home;
     server.verify().await;
@@ -913,6 +1157,8 @@ async fn review_input_isolated_from_parent_history() {
 
         // Prior user message (enveloped response_item)
         let user = codex_protocol::models::ResponseItem::Message {
+            status: None,
+            encrypted_content: None,
             id: None,
             role: "user".to_string(),
             content: vec![codex_protocol::models::ContentItem::InputText {
@@ -933,9 +1179,13 @@ async fn review_input_isolated_from_parent_history() {
 
         // Prior assistant message (enveloped response_item)
         let assistant = codex_protocol::models::ResponseItem::Message {
+            status: None,
+            encrypted_content: None,
             id: None,
             role: "assistant".to_string(),
             content: vec![codex_protocol::models::ContentItem::OutputText {
+                annotations: None,
+                logprobs: None,
                 text: "parent: assistant reply".to_string(),
             }],
             phase: None,
@@ -1016,8 +1266,8 @@ async fn review_input_isolated_from_parent_history() {
         "user message should only contain the raw review prompt"
     );
 
-    // Ensure the REVIEW_PROMPT rubric is sent via instructions.
-    let instructions = body["instructions"].as_str().expect("instructions string");
+    // Ensure the REVIEW_PROMPT rubric is sent as the base instructions.
+    let instructions = request.instructions_text();
     assert_eq!(instructions, REVIEW_PROMPT);
 
     // Also verify that a user interruption note was recorded in the rollout.
@@ -1029,7 +1279,7 @@ async fn review_input_isolated_from_parent_history() {
             continue;
         }
         let v: serde_json::Value = serde_json::from_str(line).expect("jsonl line");
-        let rl: RolloutLine = serde_json::from_value(v).expect("rollout line");
+        let rl = codex_rollout::decode_rollout_line(v).expect("rollout line");
         if let RolloutItem::ResponseItem(envelope) = rl.item
             && let ResponseItem::Message { role, content, .. } = envelope.item
             && role == "user"
@@ -1098,16 +1348,10 @@ async fn review_history_surfaces_in_parent_session() {
     // 2) Continue in the parent session; request input must not include any review items.
     let followup = "back to parent".to_string();
     codex
-        .submit(Op::UserInput {
-            items: vec![UserInput::Text {
-                text: followup.clone(),
-                text_elements: Vec::new(),
-            }],
-            final_output_json_schema: None,
-            responsesapi_client_metadata: None,
-            additional_context: Default::default(),
-            thread_settings: Default::default(),
-        })
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+            text: followup.clone(),
+            text_elements: Vec::new(),
+        }]))
         .await
         .unwrap();
     let _complete = wait_for_event(&codex, |ev| matches!(ev, EventMsg::TurnComplete(_))).await;
@@ -1213,8 +1457,8 @@ async fn review_uses_overridden_cwd_for_base_branch_merge_base() {
 
     core_test_support::submit_thread_settings(
         &codex,
-        codex_protocol::protocol::ThreadSettingsOverrides {
-            environments: Some(local_selections(repo_path.to_path_buf().abs())),
+        ThreadSettingsOverrides {
+            environments: Some(local_requests(repo_path.to_path_buf().abs())),
             ..Default::default()
         },
     )

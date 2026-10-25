@@ -1,10 +1,12 @@
 //! Skill-related configuration types shared across crates.
 
 use std::collections::HashSet;
+use std::num::NonZeroUsize;
 
 use crate::ConfigLayerSource;
 use crate::ConfigLayerStack;
 use codex_utils_absolute_path::AbsolutePathBuf;
+use codex_utils_path_uri::PathUri;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
@@ -26,6 +28,14 @@ pub struct SkillConfig {
     pub enabled: bool,
 }
 
+/// Skills required from one environment or plugin before inference.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ScopedSkillsConfig {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required: Vec<String>,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SkillsConfig {
@@ -35,6 +45,11 @@ pub struct SkillsConfig {
     /// Whether turns receive the automatic skills instructions block.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include_instructions: Option<bool>,
+
+    /// Maximum tokens used by the available-skills catalog. Defaults to 2% of
+    /// the model context window and is capped at 10,000 tokens when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_context_tokens: Option<NonZeroUsize>,
 
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub config: Vec<SkillConfig>,
@@ -62,10 +77,10 @@ impl TryFrom<toml::Value> for SkillsConfig {
 }
 
 /// Selects configured skills by their name or canonical document path.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum SkillConfigRuleSelector {
     Name(String),
-    Path(AbsolutePathBuf),
+    Path(PathUri),
 }
 
 /// Enables or disables every skill matched by its selector.
@@ -87,8 +102,8 @@ impl SkillConfigRules {
     /// Explicit path selectors remain effective even when no current skill matches.
     pub fn resolve_disabled_paths<'a>(
         &self,
-        skills: impl IntoIterator<Item = (&'a str, &'a AbsolutePathBuf)> + Clone,
-    ) -> HashSet<AbsolutePathBuf> {
+        skills: impl IntoIterator<Item = (&'a str, &'a PathUri)> + Clone,
+    ) -> HashSet<PathUri> {
         let mut disabled_paths = HashSet::new();
 
         for entry in &self.entries {
@@ -181,9 +196,9 @@ pub fn skill_config_rules_from_stack(config_layer_stack: &ConfigLayerStack) -> S
 
 fn skill_config_rule_selector(entry: &SkillConfig) -> Option<SkillConfigRuleSelector> {
     match (entry.path.as_ref(), entry.name.as_deref()) {
-        (Some(path), None) => Some(SkillConfigRuleSelector::Path(
-            path.canonicalize().unwrap_or_else(|_| path.clone()),
-        )),
+        (Some(path), None) => Some(SkillConfigRuleSelector::Path(PathUri::from_abs_path(
+            &path.canonicalize().unwrap_or_else(|_| path.clone()),
+        ))),
         (None, Some(name)) => {
             let name = name.trim();
             if name.is_empty() {

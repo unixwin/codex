@@ -11,6 +11,10 @@ use codex_app_server::in_process;
 use codex_app_server::in_process::InProcessStartArgs;
 use codex_app_server_protocol::ClientInfo;
 use codex_app_server_protocol::ClientRequest;
+use codex_app_server_protocol::CodexErrorInfo;
+use codex_app_server_protocol::DeprecationNoticeNotification;
+use codex_app_server_protocol::ErrorNotification;
+use codex_app_server_protocol::ImageReference;
 use codex_app_server_protocol::InitializeCapabilities;
 use codex_app_server_protocol::InitializeParams;
 use codex_app_server_protocol::JSONRPCError;
@@ -22,8 +26,13 @@ use codex_app_server_protocol::ThreadForkParams;
 use codex_app_server_protocol::ThreadForkResponse;
 use codex_app_server_protocol::ThreadHistoryMode;
 use codex_app_server_protocol::ThreadItem;
+use codex_app_server_protocol::ThreadItemEntry;
+use codex_app_server_protocol::ThreadItemsListAnchor;
+use codex_app_server_protocol::ThreadItemsListCursor;
 use codex_app_server_protocol::ThreadItemsListParams;
 use codex_app_server_protocol::ThreadItemsListResponse;
+use codex_app_server_protocol::ThreadItemsReadParams;
+use codex_app_server_protocol::ThreadItemsReadResponse;
 use codex_app_server_protocol::ThreadListParams;
 use codex_app_server_protocol::ThreadListResponse;
 use codex_app_server_protocol::ThreadNameUpdatedNotification;
@@ -134,8 +143,13 @@ async fn thread_read_returns_summary_without_turns() -> Result<()> {
             include_turns: false,
         })
         .await?;
-    let ThreadReadResponse { thread, .. } =
-        timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(read_id)).await??;
+    let response: Value = timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(read_id)).await??;
+    assert_eq!(response["thread"].get("model"), Some(&Value::Null));
+    assert_eq!(
+        response["thread"].get("reasoningEffort"),
+        Some(&Value::Null)
+    );
+    let ThreadReadResponse { thread, .. } = serde_json::from_value(response)?;
 
     assert_eq!(thread.id, conversation_id);
     assert_eq!(thread.preview, preview);
@@ -148,6 +162,17 @@ async fn thread_read_returns_summary_without_turns() -> Result<()> {
     assert_eq!(thread.git_info, None);
     assert_eq!(thread.turns.len(), 0);
     assert_eq!(thread.status, ThreadStatus::NotLoaded);
+
+    let list_id = mcp.send_raw_request("thread/list", Some(json!({}))).await?;
+    let response: Value = timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(list_id)).await??;
+    let listed = response["data"]
+        .as_array()
+        .expect("thread list")
+        .iter()
+        .find(|listed| listed["id"] == conversation_id)
+        .expect("stored thread should be listed");
+    assert_eq!(listed.get("model"), Some(&Value::Null));
+    assert_eq!(listed.get("reasoningEffort"), Some(&Value::Null));
 
     Ok(())
 }
@@ -194,6 +219,7 @@ async fn thread_read_can_include_turns() -> Result<()> {
     assert_eq!(thread.turns.len(), 1);
     let turn = &thread.turns[0];
     assert_eq!(turn.status, TurnStatus::Completed);
+    assert_eq!(turn.root_turn_id, None);
     assert_eq!(turn.items_view, TurnItemsView::Full);
     assert_eq!(turn.items.len(), 1, "expected user message item");
     match &turn.items[0] {
@@ -209,6 +235,116 @@ async fn thread_read_can_include_turns() -> Result<()> {
         other => panic!("expected user message item, got {other:?}"),
     }
     assert_eq!(thread.status, ThreadStatus::NotLoaded);
+    assert!(
+        !mcp.pending_notification_methods()
+            .contains(&"deprecationNotice".to_string())
+    );
+
+    Ok(())
+}
+
+/// Preserves a file-backed image and causal root across completion and a cold history read.
+#[test_case::test_case(ThreadHistoryMode::Legacy; "legacy")]
+#[test_case::test_case(ThreadHistoryMode::Paginated; "paginated")]
+#[tokio::test]
+async fn thread_read_preserves_file_id_and_root_from_completed_turn(
+    history_mode: ThreadHistoryMode,
+) -> Result<()> {
+    let server = create_mock_responses_server_repeating_assistant("Done").await;
+    let codex_home = TempDir::new()?;
+    MockResponsesConfig::new(&server.uri()).write(codex_home.path())?;
+
+    let mut mcp = TestAppServer::builder()
+        .with_codex_home(codex_home.path())
+        .build_initialized()
+        .await?;
+    let start_id = mcp
+        .send_thread_start_request_with_auto_env(ThreadStartParams {
+            model: Some("mock-model".to_string()),
+            history_mode: Some(history_mode),
+            ..Default::default()
+        })
+        .await?;
+    let ThreadStartResponse { thread, .. } =
+        timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(start_id)).await??;
+    let image = UserInput::Image {
+        image: ImageReference::File {
+            file_id: "file_123".to_string(),
+        },
+        detail: None,
+    };
+
+    let completed = timeout(
+        DEFAULT_READ_TIMEOUT,
+        mcp.start_turn_and_wait_for_completion(TurnStartParams {
+            thread_id: thread.id.clone(),
+            input: vec![image.clone()],
+            root_turn_id: Some("causal-root".to_string()),
+            ..Default::default()
+        }),
+    )
+    .await??;
+    let expected_root = "causal-root";
+    assert_eq!(completed.turn.root_turn_id.as_deref(), Some(expected_root));
+
+    let read_id = mcp
+        .send_thread_read_request(ThreadReadParams {
+            thread_id: thread.id.clone(),
+            include_turns: true,
+        })
+        .await?;
+    let ThreadReadResponse {
+        thread: loaded_thread,
+        ..
+    } = timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(read_id)).await??;
+    let ThreadItem::UserMessage { content, .. } = &loaded_thread.turns[0].items[0] else {
+        panic!("expected completed turn to start with a user message");
+    };
+    assert_eq!(content, &vec![image.clone()]);
+    assert_eq!(
+        loaded_thread.turns[0].root_turn_id.as_deref(),
+        Some(expected_root)
+    );
+
+    timeout(DEFAULT_READ_TIMEOUT, mcp.shutdown_gracefully()).await??;
+    drop(mcp);
+
+    let mut mcp = TestAppServer::builder()
+        .with_codex_home(codex_home.path())
+        .build_initialized()
+        .await?;
+    let read_id = mcp
+        .send_thread_read_request(ThreadReadParams {
+            thread_id: thread.id.clone(),
+            include_turns: true,
+        })
+        .await?;
+    let ThreadReadResponse {
+        thread: restarted_thread,
+        ..
+    } = timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(read_id)).await??;
+    let ThreadItem::UserMessage { content, .. } = &restarted_thread.turns[0].items[0] else {
+        panic!("expected persisted turn to start with a user message");
+    };
+    assert_eq!(content, &vec![image]);
+    assert_eq!(
+        restarted_thread.turns[0].root_turn_id.as_deref(),
+        Some(expected_root)
+    );
+    let page_id = mcp
+        .send_thread_turns_list_request(ThreadTurnsListParams {
+            thread_id: thread.id,
+            cursor: None,
+            limit: Some(1),
+            sort_direction: Some(SortDirection::Asc),
+            items_view: None,
+        })
+        .await?;
+    let page: ThreadTurnsListResponse =
+        timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(page_id)).await??;
+    assert_eq!(page.data.len(), 1);
+    assert_eq!(page.data[0].id, completed.turn.id);
+    assert_eq!(page.data[0].root_turn_id.as_deref(), Some(expected_root));
 
     Ok(())
 }
@@ -240,13 +376,41 @@ async fn paginated_stored_thread_routes_projected_turns() -> Result<()> {
             include_turns: false,
         })
         .await?;
-    let ThreadReadResponse { thread } =
+    let ThreadReadResponse { thread, .. } =
         timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(read_id)).await??;
     assert_eq!(thread.history_mode, ThreadHistoryMode::Paginated);
     assert!(thread.turns.is_empty());
+    assert!(
+        !mcp.pending_notification_methods()
+            .contains(&"deprecationNotice".to_string())
+    );
+
+    let full_read_id = mcp
+        .send_thread_read_request(ThreadReadParams {
+            thread_id: conversation_id.clone(),
+            include_turns: true,
+        })
+        .await?;
+    let notice: DeprecationNoticeNotification = timeout(
+        DEFAULT_READ_TIMEOUT,
+        mcp.read_notification("deprecationNotice"),
+    )
+    .await??;
+    assert_eq!(
+        notice,
+        DeprecationNoticeNotification {
+            summary: "Full-history hydration is deprecated for paginated threads; omit `includeTurns` or set it to `false`, then page with `thread/turns/list` and `thread/items/list`.".to_string(),
+            details: None,
+        }
+    );
+    let _: ThreadReadResponse =
+        timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(full_read_id)).await??;
 
     let list_id = mcp
         .send_thread_list_request(ThreadListParams {
+            excluded_thread_ids: None,
+            attached_to_thread_id: None,
+            originators: None,
             cursor: None,
             limit: Some(50),
             sort_key: None,
@@ -255,6 +419,7 @@ async fn paginated_stored_thread_routes_projected_turns() -> Result<()> {
             source_kinds: None,
             archived: None,
             section_id: None,
+            project_id: None,
             cwd: None,
             use_state_db_only: false,
             search_term: None,
@@ -465,6 +630,9 @@ async fn thread_search_occurrences_reads_paginated_projection() -> Result<()> {
     );
     store
         .create_thread(CreateThreadParams {
+            attached_thread: false,
+            creator_user_id: None,
+            creator_account_id: None,
             session_id: thread_id.into(),
             thread_id,
             extra_config: None,
@@ -481,6 +649,7 @@ async fn thread_search_occurrences_reads_paginated_projection() -> Result<()> {
             history_base: None,
             subagent_history_start_ordinal: None,
             initial_window_id: Uuid::now_v7().to_string(),
+            runtime_workspace_roots: None,
             metadata: ThreadPersistenceMetadata {
                 cwd: Some(codex_home.path().to_path_buf()),
                 model_provider: "mock_provider".to_string(),
@@ -536,6 +705,22 @@ async fn thread_search_occurrences_reads_paginated_projection() -> Result<()> {
                         }],
                         phase: Some(MessagePhase::Commentary),
                         memory_citation: None,
+                        delivery: None,
+                        questions: None,
+                    }),
+                ),
+                paginated_completed_item(
+                    thread_id,
+                    "turn-1",
+                    CoreTurnItem::AgentMessage(AgentMessageItem {
+                        id: "partial-1".to_string(),
+                        content: vec![AgentMessageContent::Text {
+                            text: "stable partial answer".to_string(),
+                        }],
+                        phase: Some(MessagePhase::PartialAnswer),
+                        memory_citation: None,
+                        delivery: None,
+                        questions: None,
                     }),
                 ),
                 paginated_completed_item(
@@ -548,6 +733,8 @@ async fn thread_search_occurrences_reads_paginated_projection() -> Result<()> {
                         }],
                         phase: Some(MessagePhase::FinalAnswer),
                         memory_citation: None,
+                        delivery: None,
+                        questions: None,
                     }),
                 ),
                 paginated_turn_completed("turn-1"),
@@ -626,6 +813,24 @@ async fn thread_search_occurrences_reads_paginated_projection() -> Result<()> {
     assert_eq!(data[2].snippet, "😀 Final needle");
     assert_eq!(data[2].snippet_match_range.start, 9);
     assert_eq!(data[2].snippet_match_range.end, 15);
+    assert_eq!(next_cursor, None);
+
+    let request_id = mcp
+        .send_thread_search_occurrences_request(ThreadSearchOccurrencesParams {
+            thread_id: thread_id.to_string(),
+            search_term: "partial".to_string(),
+            cursor: None,
+            limit: Some(3),
+        })
+        .await?;
+    let ThreadSearchOccurrencesResponse { data, next_cursor } =
+        timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(request_id)).await??;
+    assert_eq!(
+        data.iter()
+            .map(|occurrence| (occurrence.item_id.as_str(), occurrence.snippet.as_str()))
+            .collect::<Vec<_>>(),
+        vec![("partial-1", "stable partial answer")]
+    );
     assert_eq!(next_cursor, None);
 
     let fork_request_id = mcp
@@ -728,6 +933,7 @@ async fn thread_turns_list_reads_store_history_without_rollout_path() -> Result<
         loader_overrides,
         strict_config: false,
         cloud_config_bundle: CloudConfigBundleLoader::default(),
+        embedded_network_policy: Default::default(),
         thread_config_loader: Arc::new(codex_config::NoopThreadConfigLoader),
         feedback: CodexFeedback::new(),
         log_db: None,
@@ -798,6 +1004,7 @@ async fn thread_read_loaded_include_turns_reads_store_history_without_rollout_pa
         loader_overrides,
         strict_config: false,
         cloud_config_bundle: CloudConfigBundleLoader::default(),
+        embedded_network_policy: Default::default(),
         thread_config_loader: Arc::new(codex_config::NoopThreadConfigLoader),
         feedback: CodexFeedback::new(),
         log_db: None,
@@ -906,6 +1113,7 @@ async fn thread_list_includes_store_thread_without_rollout_path() -> Result<()> 
         loader_overrides,
         strict_config: false,
         cloud_config_bundle: CloudConfigBundleLoader::default(),
+        embedded_network_policy: Default::default(),
         thread_config_loader: Arc::new(codex_config::NoopThreadConfigLoader),
         feedback: CodexFeedback::new(),
         log_db: None,
@@ -933,6 +1141,9 @@ async fn thread_list_includes_store_thread_without_rollout_path() -> Result<()> 
         .request(ClientRequest::ThreadList {
             request_id: RequestId::Integer(1),
             params: ThreadListParams {
+                excluded_thread_ids: None,
+                attached_to_thread_id: None,
+                originators: None,
                 cursor: None,
                 limit: Some(10),
                 sort_key: None,
@@ -941,6 +1152,7 @@ async fn thread_list_includes_store_thread_without_rollout_path() -> Result<()> 
                 source_kinds: None,
                 archived: None,
                 section_id: None,
+                project_id: None,
                 cwd: None,
                 use_state_db_only: false,
                 search_term: None,
@@ -999,7 +1211,7 @@ async fn thread_read_can_return_archived_threads_by_id() -> Result<()> {
             include_turns: false,
         })
         .await?;
-    let ThreadReadResponse { thread } =
+    let ThreadReadResponse { thread, .. } =
         timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(read_id)).await??;
 
     assert_eq!(thread.id, conversation_id);
@@ -1312,6 +1524,9 @@ async fn paginated_thread_name_set_is_reflected_in_read_list_and_metadata_resume
     // List should also surface the name.
     let list_id = mcp
         .send_thread_list_request(ThreadListParams {
+            excluded_thread_ids: None,
+            attached_to_thread_id: None,
+            originators: None,
             cursor: None,
             limit: Some(50),
             sort_key: None,
@@ -1320,6 +1535,7 @@ async fn paginated_thread_name_set_is_reflected_in_read_list_and_metadata_resume
             source_kinds: None,
             archived: None,
             section_id: None,
+            project_id: None,
             cwd: None,
             use_state_db_only: true,
             search_term: None,
@@ -1409,6 +1625,7 @@ async fn thread_read_include_turns_rejects_unmaterialized_loaded_thread() -> Res
     let start_id = mcp
         .send_thread_start_request_with_auto_env(ThreadStartParams {
             model: Some("mock-model".to_string()),
+            history_mode: Some(ThreadHistoryMode::Legacy),
             ..Default::default()
         })
         .await?;
@@ -1515,6 +1732,9 @@ async fn paginated_history_lists_and_legacy_reads_use_projected_turns_and_items(
     );
     store
         .create_thread(CreateThreadParams {
+            attached_thread: false,
+            creator_user_id: None,
+            creator_account_id: None,
             session_id: thread_id.into(),
             thread_id,
             extra_config: None,
@@ -1531,6 +1751,7 @@ async fn paginated_history_lists_and_legacy_reads_use_projected_turns_and_items(
             history_base: None,
             subagent_history_start_ordinal: None,
             initial_window_id: Uuid::now_v7().to_string(),
+            runtime_workspace_roots: None,
             metadata: ThreadPersistenceMetadata {
                 cwd: Some(codex_home.path().to_path_buf()),
                 model_provider: "mock_provider".to_string(),
@@ -1574,6 +1795,8 @@ async fn paginated_history_lists_and_legacy_reads_use_projected_turns_and_items(
                         }],
                         phase: None,
                         memory_citation: None,
+                        delivery: None,
+                        questions: None,
                     }),
                 ),
                 paginated_completed_item(
@@ -1609,6 +1832,7 @@ async fn paginated_history_lists_and_legacy_reads_use_projected_turns_and_items(
 
     let expected_turn_1_full = Turn {
         id: "turn-1".to_string(),
+        root_turn_id: None,
         items: vec![
             ThreadItem::UserMessage {
                 id: "user-1".to_string(),
@@ -1625,6 +1849,8 @@ async fn paginated_history_lists_and_legacy_reads_use_projected_turns_and_items(
                 text: "first".to_string(),
                 phase: None,
                 memory_citation: None,
+                delivery: None,
+                questions: None,
             },
         ],
         items_view: TurnItemsView::Full,
@@ -1636,6 +1862,7 @@ async fn paginated_history_lists_and_legacy_reads_use_projected_turns_and_items(
     };
     let expected_turn_2_full = Turn {
         id: "turn-2".to_string(),
+        root_turn_id: None,
         items: vec![ThreadItem::UserMessage {
             id: "user-2".to_string(),
             client_id: None,
@@ -1658,6 +1885,7 @@ async fn paginated_history_lists_and_legacy_reads_use_projected_turns_and_items(
         .await?;
     let ThreadReadResponse {
         thread: unloaded_thread,
+        ..
     } = timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(read_id)).await??;
     assert_eq!(unloaded_thread.turns, expected_full_turns);
 
@@ -1799,6 +2027,7 @@ async fn paginated_history_lists_and_legacy_reads_use_projected_turns_and_items(
         first_page.data,
         vec![Turn {
             id: "turn-1".to_string(),
+            root_turn_id: None,
             items: vec![
                 ThreadItem::UserMessage {
                     id: "user-1".to_string(),
@@ -1810,6 +2039,8 @@ async fn paginated_history_lists_and_legacy_reads_use_projected_turns_and_items(
                     text: "first".to_string(),
                     phase: None,
                     memory_citation: None,
+                    delivery: None,
+                    questions: None,
                 },
             ],
             items_view: TurnItemsView::Summary,
@@ -1834,6 +2065,7 @@ async fn paginated_history_lists_and_legacy_reads_use_projected_turns_and_items(
         second_page.data,
         vec![Turn {
             id: "turn-2".to_string(),
+            root_turn_id: None,
             items: Vec::new(),
             items_view: TurnItemsView::NotLoaded,
             status: TurnStatus::Interrupted,
@@ -1864,9 +2096,19 @@ async fn paginated_history_lists_and_legacy_reads_use_projected_turns_and_items(
         SortDirection::Asc,
     )
     .await?;
-    assert_eq!(first_items_page.data.len(), 1);
-    assert_eq!(first_items_page.data[0].turn_id, "turn-1");
-    assert_eq!(first_items_page.data[0].item.id(), "user-1");
+    assert_eq!(
+        first_items_page.data,
+        vec![ThreadItemEntry {
+            turn_id: "turn-1".to_string(),
+            item: ThreadItem::UserMessage {
+                id: "user-1".to_string(),
+                client_id: None,
+                content: Vec::new(),
+            },
+            started_at_ms: Some(0),
+            completed_at_ms: Some(1),
+        }]
+    );
     let second_items_page = read_items_page(
         &mut mcp,
         thread_id,
@@ -1893,6 +2135,126 @@ async fn paginated_history_lists_and_legacy_reads_use_projected_turns_and_items(
     assert_eq!(third_items_page.data[0].item.id(), "agent-1");
     assert_eq!(third_items_page.data[1].turn_id, "turn-2");
     assert_eq!(third_items_page.data[1].item.id(), "user-2");
+
+    let anchor_params = ThreadItemsListParams {
+        thread_id: thread_id.to_string(),
+        turn_id: Some("turn-1".to_string()),
+        cursor: None,
+        limit: Some(1),
+        sort_direction: None,
+    };
+    for direction in [None, Some(SortDirection::Desc)] {
+        let request = mcp
+            .send_thread_items_list_request(ThreadItemsListParams {
+                limit: Some(10),
+                sort_direction: direction,
+                ..anchor_params.clone()
+            })
+            .await?;
+        let ordinary: ThreadItemsListResponse =
+            timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(request)).await??;
+        assert_eq!(ordinary.data.len(), 3);
+        let request = mcp
+            .send_thread_items_list_request(ThreadItemsListParams {
+                cursor: Some(ThreadItemsListCursor::Anchor(ThreadItemsListAnchor::Item {
+                    item_id: ordinary.data[0].item.id().to_string(),
+                })),
+                sort_direction: direction,
+                ..anchor_params.clone()
+            })
+            .await?;
+        let anchored: ThreadItemsListResponse =
+            timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(request)).await??;
+        assert_eq!(anchored.data, ordinary.data[1..2]);
+        let request = mcp
+            .send_thread_items_list_request(ThreadItemsListParams {
+                cursor: Some(ThreadItemsListCursor::Opaque(
+                    anchored
+                        .next_cursor
+                        .expect("anchored page has a continuation"),
+                )),
+                sort_direction: direction,
+                ..anchor_params.clone()
+            })
+            .await?;
+        let continued: ThreadItemsListResponse =
+            timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(request)).await??;
+        assert_eq!(continued.data, ordinary.data[2..]);
+        assert_eq!(continued.next_cursor, None);
+    }
+    for (turn_id, anchor, message) in [
+        (
+            None,
+            "steer-1",
+            "turnId is required when cursor is an item anchor",
+        ),
+        (
+            Some("turn-1"),
+            "missing",
+            "cursor.itemId does not identify an item in the requested history scope",
+        ),
+    ] {
+        let request = mcp
+            .send_thread_items_list_request(ThreadItemsListParams {
+                turn_id: turn_id.map(str::to_string),
+                cursor: Some(ThreadItemsListCursor::Anchor(ThreadItemsListAnchor::Item {
+                    item_id: anchor.to_string(),
+                })),
+                ..anchor_params.clone()
+            })
+            .await?;
+        let error = timeout(
+            DEFAULT_READ_TIMEOUT,
+            mcp.read_stream_until_error_message(RequestId::Integer(request)),
+        )
+        .await??;
+        assert_eq!(
+            (error.error.code, error.error.message.as_str()),
+            (-32602, message)
+        );
+    }
+    let read_id = mcp
+        .send_thread_items_read_request(ThreadItemsReadParams {
+            thread_id: thread_id.to_string(),
+            item_ids: vec![
+                "agent-1".to_string(),
+                "steer-1".to_string(),
+                "user-2".to_string(),
+                "missing".to_string(),
+            ],
+            turn_id: "turn-1".to_string(),
+        })
+        .await?;
+    let read: ThreadItemsReadResponse =
+        timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(read_id)).await??;
+    assert_eq!(
+        read.data,
+        vec![
+            ThreadItemEntry {
+                turn_id: "turn-1".to_string(),
+                item: ThreadItem::UserMessage {
+                    id: "steer-1".to_string(),
+                    client_id: Some("updated-steer".to_string()),
+                    content: Vec::new(),
+                },
+                started_at_ms: Some(0),
+                completed_at_ms: Some(1),
+            },
+            ThreadItemEntry {
+                turn_id: "turn-1".to_string(),
+                item: ThreadItem::AgentMessage {
+                    id: "agent-1".to_string(),
+                    text: "first".to_string(),
+                    phase: None,
+                    memory_citation: None,
+                    delivery: None,
+                    questions: None,
+                },
+                started_at_ms: Some(0),
+                completed_at_ms: Some(1),
+            },
+        ]
+    );
 
     let turn_start_id = mcp
         .send_turn_start_request(TurnStartParams {
@@ -1921,6 +2283,7 @@ async fn paginated_history_lists_and_legacy_reads_use_projected_turns_and_items(
         .await?;
     let ThreadReadResponse {
         thread: loaded_thread,
+        ..
     } = timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(read_id)).await??;
     assert_eq!(&loaded_thread.turns[..2], expected_full_turns);
     assert_eq!(
@@ -1932,7 +2295,7 @@ async fn paginated_history_lists_and_legacy_reads_use_projected_turns_and_items(
 }
 
 #[tokio::test]
-async fn thread_items_list_returns_unsupported() -> Result<()> {
+async fn thread_items_read_validates_ids_before_history_access() -> Result<()> {
     let server = create_mock_responses_server_repeating_assistant("Done").await;
     let codex_home = TempDir::new()?;
     MockResponsesConfig::new(&server.uri()).write(codex_home.path())?;
@@ -1964,15 +2327,53 @@ async fn thread_items_list_returns_unsupported() -> Result<()> {
         "thread/items/list is not supported yet"
     );
 
+    let read = ThreadItemsReadParams {
+        thread_id: "00000000-0000-4000-8000-000000000123".to_string(),
+        item_ids: vec!["item".to_string()],
+        turn_id: "turn".to_string(),
+    };
+    for item_ids in [
+        Vec::new(),
+        (0..101).map(|index| index.to_string()).collect(),
+    ] {
+        let id = mcp
+            .send_thread_items_read_request(ThreadItemsReadParams {
+                item_ids,
+                ..read.clone()
+            })
+            .await?;
+        let error: JSONRPCError = timeout(
+            DEFAULT_READ_TIMEOUT,
+            mcp.read_stream_until_error_message(RequestId::Integer(id)),
+        )
+        .await??;
+        assert_eq!(error.error.code, -32600);
+        assert_eq!(error.error.message, "itemIds must contain 1 to 100 IDs");
+    }
+
+    let max_read_id = mcp
+        .send_thread_items_read_request(ThreadItemsReadParams {
+            item_ids: (0..100).map(|index| index.to_string()).collect(),
+            ..read
+        })
+        .await?;
+    let max_read_error: JSONRPCError = timeout(
+        DEFAULT_READ_TIMEOUT,
+        mcp.read_stream_until_error_message(RequestId::Integer(max_read_id)),
+    )
+    .await??;
+    assert_eq!(max_read_error.error.code, -32601);
+
     Ok(())
 }
 
 #[tokio::test]
-async fn thread_read_reports_system_error_idle_flag_after_failed_turn() -> Result<()> {
+async fn thread_read_preserves_model_not_found_after_failed_turn() -> Result<()> {
     let server = responses::start_mock_server().await;
+    let message = "Access to this deployment ended.";
     let _response_mock = responses::mount_sse_once(
         &server,
-        responses::sse_failed("resp-1", "server_error", "simulated failure"),
+        responses::sse_failed("resp-1", "model_not_found", message),
     )
     .await;
     let codex_home = TempDir::new()?;
@@ -1983,14 +2384,12 @@ async fn thread_read_reports_system_error_idle_flag_after_failed_turn() -> Resul
         .build_initialized()
         .await?;
 
-    let start_id = mcp
-        .send_thread_start_request_with_auto_env(ThreadStartParams {
+    let ThreadStartResponse { thread, .. } = mcp
+        .start_thread(ThreadStartParams {
             model: Some("mock-model".to_string()),
             ..Default::default()
         })
         .await?;
-    let ThreadStartResponse { thread, .. } =
-        timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(start_id)).await??;
 
     let turn_start_id = mcp
         .send_turn_start_request(TurnStartParams {
@@ -2005,22 +2404,34 @@ async fn thread_read_reports_system_error_idle_flag_after_failed_turn() -> Resul
         .await?;
     let _: TurnStartResponse =
         timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(turn_start_id)).await??;
+    let live: ErrorNotification =
+        timeout(DEFAULT_READ_TIMEOUT, mcp.read_notification("error")).await??;
+    assert!(!live.will_retry);
+    assert_eq!(
+        live.error.codex_error_info,
+        Some(CodexErrorInfo::ModelNotFound)
+    );
+    assert_eq!(live.error.message, message);
     timeout(
         DEFAULT_READ_TIMEOUT,
-        mcp.read_stream_until_notification_message("error"),
+        mcp.read_stream_until_notification_message("turn/completed"),
     )
     .await??;
 
     let read_id = mcp
         .send_thread_read_request(ThreadReadParams {
             thread_id: thread.id,
-            include_turns: false,
+            include_turns: true,
         })
         .await?;
     let ThreadReadResponse { thread, .. } =
         timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(read_id)).await??;
 
-    assert_eq!(thread.status, ThreadStatus::SystemError,);
+    assert_eq!(thread.status, ThreadStatus::SystemError);
+    assert_eq!(
+        thread.turns.last().and_then(|turn| turn.error.as_ref()),
+        Some(&live.error)
+    );
 
     Ok(())
 }
@@ -2055,6 +2466,8 @@ fn append_agent_message(path: &Path, timestamp: &str, text: &str) -> anyhow::Res
                 message: text.to_string(),
                 phase: None,
                 memory_citation: None,
+                delivery: None,
+                questions: None,
             }))?,
         })
     )?;
@@ -2139,7 +2552,7 @@ async fn read_items_page(
         .send_thread_items_list_request(ThreadItemsListParams {
             thread_id: thread_id.to_string(),
             turn_id: turn_id.map(str::to_string),
-            cursor,
+            cursor: cursor.map(ThreadItemsListCursor::Opaque),
             limit,
             sort_direction: Some(sort_direction),
         })
@@ -2154,7 +2567,9 @@ async fn read_items_page(
 
 fn paginated_turn_started(turn_id: &str) -> RolloutItem {
     RolloutItem::EventMsg(EventMsg::TurnStarted(TurnStartedEvent {
+        turn_attribution: None,
         turn_id: turn_id.to_string(),
+        root_turn_id: None,
         trace_id: None,
         started_at: Some(10),
         model_context_window: None,
@@ -2164,6 +2579,7 @@ fn paginated_turn_started(turn_id: &str) -> RolloutItem {
 
 fn paginated_turn_completed(turn_id: &str) -> RolloutItem {
     RolloutItem::EventMsg(EventMsg::TurnComplete(TurnCompleteEvent {
+        root_turn_id: None,
         turn_id: turn_id.to_string(),
         last_agent_message: None,
         error: None,
@@ -2233,6 +2649,9 @@ async fn seed_pathless_store_thread(
 ) -> Result<()> {
     store
         .create_thread(CreateThreadParams {
+            attached_thread: false,
+            creator_user_id: None,
+            creator_account_id: None,
             session_id: thread_id.into(),
             thread_id,
             extra_config: None,
@@ -2249,6 +2668,7 @@ async fn seed_pathless_store_thread(
             history_base: None,
             subagent_history_start_ordinal: None,
             initial_window_id: Uuid::now_v7().to_string(),
+            runtime_workspace_roots: None,
             metadata: ThreadPersistenceMetadata {
                 cwd: None,
                 model_provider: "test-provider".to_string(),

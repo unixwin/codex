@@ -26,6 +26,7 @@ const TRANSIENT_FAILURE_RETRY_DELAY: Duration = Duration::from_secs(30);
 
 /// Exchanges assertions and retains only the current short-lived access token in memory.
 pub struct WorkloadIdentityExchange {
+    network_policy: codex_http_client::NetworkPolicy,
     client: HttpClient,
     completed_attempts: AtomicU64,
     config: WorkloadIdentityConfig,
@@ -61,6 +62,7 @@ impl WorkloadIdentityExchange {
                 .map_err(|_| WorkloadIdentityError::HttpClientConfiguration)
         }?;
         Ok(Self {
+            network_policy: http_client_factory.network_policy().clone(),
             client,
             completed_attempts: AtomicU64::new(0),
             config,
@@ -96,11 +98,10 @@ impl WorkloadIdentityExchange {
                 return Ok(token);
             }
         }
-
         let valid_from = Instant::now();
         let result = match self.exchange_uncached().await {
             Ok(token) => state.store(token, valid_from, Instant::now()),
-            Err(error) if error.allows_cached_fallback() => {
+            Err(error) if error.is_transient() => {
                 let now = Instant::now();
                 match state.cached.as_mut() {
                     Some(cached) if cached.expires_at > now => {
@@ -156,65 +157,74 @@ impl WorkloadIdentityExchange {
         result
     }
 
+    /// Drops the cached token only when it is still the token the caller rejected.
+    pub async fn invalidate_if_current(&self, observed_token_version: u64) {
+        let mut state = self.state.lock().await;
+        if state.token_generation == observed_token_version {
+            state.cached = None;
+            state.last_attempt_error = None;
+        }
+    }
+
     fn complete_attempt(&self, state: &mut CacheState, error: Option<&WorkloadIdentityError>) {
         state.last_attempt_error = error.cloned();
         self.completed_attempts.fetch_add(1, Ordering::Release);
     }
 
     async fn exchange_uncached(&self) -> Result<WorkloadIdentityToken, WorkloadIdentityError> {
-        let assertion = read_assertion(&self.config.assertion_file).await?;
-        let body = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("grant_type", JWT_BEARER_GRANT_TYPE)
-            .append_pair("assertion", &assertion)
-            .append_pair("federation_rule_id", &self.config.federation_rule_id)
-            .finish();
-        let response = self
-            .client
-            .post(self.token_url.as_str())
-            .header("content-type", "application/x-www-form-urlencoded")
-            .body(body)
-            .timeout(REQUEST_TIMEOUT)
-            .send()
-            .await
-            .map_err(|_| WorkloadIdentityError::ExchangeUnavailable)?;
-        if !response.status().is_success() {
-            return Err(WorkloadIdentityError::ExchangeRejected(
-                response.status().as_u16(),
-            ));
-        }
-        if response
-            .content_length()
-            .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
-        {
-            return Err(WorkloadIdentityError::InvalidExchangeResponse);
-        }
+        let permit = self.network_policy.acquire(&self.token_url)?;
+        permit
+            .run(async {
+                let assertion = read_assertion(&self.config.assertion_file).await?;
+                let body = {
+                    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+                    serializer
+                        .append_pair("grant_type", JWT_BEARER_GRANT_TYPE)
+                        .append_pair("assertion", &assertion)
+                        .append_pair("federation_rule_id", &self.config.federation_rule_id);
+                    if let Some(context) = &self.config.workload_identity_context {
+                        serializer.append_pair("workload_identity_context", context);
+                    }
+                    serializer.finish()
+                };
+                let response = self
+                    .client
+                    .post(self.token_url.as_str())
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(body)
+                    .timeout(REQUEST_TIMEOUT)
+                    .send()
+                    .await
+                    .map_err(|_| WorkloadIdentityError::ExchangeUnavailable)?;
+                if !response.status().is_success() {
+                    return Err(WorkloadIdentityError::ExchangeRejected(
+                        response.status().as_u16(),
+                    ));
+                }
+                if response
+                    .content_length()
+                    .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
+                {
+                    return Err(WorkloadIdentityError::InvalidExchangeResponse);
+                }
 
-        let mut response = response;
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|_| WorkloadIdentityError::ExchangeUnavailable)?
-        {
-            if chunk.len() > MAX_RESPONSE_BYTES.saturating_sub(bytes.len()) {
-                return Err(WorkloadIdentityError::InvalidExchangeResponse);
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        serde_json::from_slice::<TokenExchangeResponse>(&bytes)
-            .map_err(|_| WorkloadIdentityError::InvalidExchangeResponse)?
-            .into_token()
-    }
-}
-
-impl WorkloadIdentityError {
-    fn allows_cached_fallback(&self) -> bool {
-        matches!(
-            self,
-            Self::AssertionFile { .. }
-                | Self::ExchangeUnavailable
-                | Self::ExchangeRejected(408 | 429 | 500..=599)
-        )
+                let mut response = response;
+                let mut bytes = Vec::new();
+                while let Some(chunk) = response
+                    .chunk()
+                    .await
+                    .map_err(|_| WorkloadIdentityError::ExchangeUnavailable)?
+                {
+                    if chunk.len() > MAX_RESPONSE_BYTES.saturating_sub(bytes.len()) {
+                        return Err(WorkloadIdentityError::InvalidExchangeResponse);
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                serde_json::from_slice::<TokenExchangeResponse>(&bytes)
+                    .map_err(|_| WorkloadIdentityError::InvalidExchangeResponse)?
+                    .into_token()
+            })
+            .await?
     }
 }
 

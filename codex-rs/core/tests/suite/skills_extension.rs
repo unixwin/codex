@@ -1,4 +1,7 @@
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
 use anyhow::Result;
 use codex_config::ConfigLayerEntry;
@@ -7,21 +10,64 @@ use codex_config::ConfigLayerStack;
 use codex_config::ConfigRequirements;
 use codex_config::ConfigRequirementsToml;
 use codex_core::StartThreadOptions;
+use codex_core::TurnInputRequest;
+use codex_core::WaitForEnvironmentToolConfig;
 use codex_core::config::Config;
+use codex_core::config::Constrained;
 use codex_exec_server::CreateDirectoryOptions;
+use codex_exec_server::EnvironmentManager;
+use codex_exec_server::ExecParams;
+use codex_exec_server::ExecProcessEvent;
 use codex_exec_server::LOCAL_ENVIRONMENT_ID;
+use codex_exec_server::ProcessId;
+use codex_exec_server::RemoveOptions;
+use codex_extension_api::ExtensionDataInit;
 use codex_extension_api::ExtensionEventSink;
+use codex_extension_api::ExtensionFuture;
 use codex_extension_api::ExtensionRegistryBuilder;
 use codex_extension_api::ExtensionWarning;
+use codex_extension_api::SkillInvocationContributor;
+use codex_extension_api::SkillInvocationInput;
 use codex_features::Feature;
+use codex_history::InitialHistory;
+use codex_history::ResumedHistory;
+use codex_history::RolloutItem;
 use codex_login::CodexAuth;
 use codex_mcp::CODEX_APPS_MCP_SERVER_NAME;
+use codex_models_manager::bundled_models_response;
+use codex_otel::OtelExporter;
+use codex_otel::OtelHttpProtocol;
+use codex_otel::OtelProvider;
+use codex_otel::OtelSettings;
+use codex_otel::THREAD_SKILLS_KEPT_TOTAL_METRIC;
+use codex_protocol::capabilities::CapabilityRootLocation;
+use codex_protocol::capabilities::SelectedCapabilityRoot;
+use codex_protocol::mcp_policy::EnvironmentMcpPolicy;
+use codex_protocol::models::FileSystemPermissions;
+use codex_protocol::models::PermissionProfile;
+use codex_protocol::openai_models::ModelsResponse;
+use codex_protocol::openai_models::TruncationPolicyConfig;
+use codex_protocol::permissions::FileSystemAccessMode;
+use codex_protocol::permissions::FileSystemPath;
+use codex_protocol::permissions::FileSystemSandboxEntry;
+use codex_protocol::permissions::FileSystemSandboxPolicy;
+use codex_protocol::permissions::FileSystemSpecialPath;
+use codex_protocol::permissions::NetworkSandboxPolicy;
+use codex_protocol::protocol::AskForApproval;
+use codex_protocol::protocol::EnvironmentConfigState;
 use codex_protocol::protocol::Event;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::Op;
+use codex_protocol::protocol::ThreadSettingsOverrides;
+use codex_protocol::protocol::TurnEnvironmentSelection;
+use codex_protocol::protocol::TurnSettingsUpdate;
+use codex_protocol::protocol::TurnSettingsUpdateOutcome;
+use codex_protocol::request_permissions::PermissionGrantScope;
+use codex_protocol::request_permissions::RequestPermissionProfile;
+use codex_protocol::request_permissions::RequestPermissionsResponse;
 use codex_protocol::user_input::UserInput;
+use codex_skills_extension::ExecutorSkillProvider;
 use codex_skills_extension::HostSkillProvider;
-use codex_skills_extension::OrchestratorSkillProvider;
 use codex_skills_extension::SkillProvider;
 use codex_skills_extension::SkillProviderSource;
 use codex_skills_extension::SkillProviders;
@@ -41,44 +87,98 @@ use codex_skills_extension::provider::SkillListQuery;
 use codex_skills_extension::provider::SkillProviderFuture;
 use codex_skills_extension::provider::SkillReadRequest;
 use codex_skills_extension::provider::SkillSearchRequest;
+use codex_thread_store::LoadThreadHistoryParams;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::PathUri;
 use codex_utils_string::approx_token_count;
 use core_test_support::apps_test_server::AppsTestServer;
 use core_test_support::apps_test_server::apps_enabled_builder;
+use core_test_support::context_snapshot;
+use core_test_support::context_snapshot::ContextSnapshotOptions;
 use core_test_support::responses;
 use core_test_support::responses::ev_completed;
 use core_test_support::responses::ev_response_created;
 use core_test_support::responses::mount_sse_once;
 use core_test_support::responses::sse;
+use core_test_support::responses::start_websocket_server;
 use core_test_support::skip_if_no_network;
 use core_test_support::skip_if_remote;
 use core_test_support::skip_if_target_windows;
 use core_test_support::skip_if_wine_exec;
+use core_test_support::test_codex::environment_config_for_selection;
 use core_test_support::test_codex::test_codex;
+use core_test_support::test_codex::test_env;
+use core_test_support::test_codex::turn_permission_fields;
+use core_test_support::wait_for_event;
 use core_test_support::wait_for_mcp_server;
+use opentelemetry_sdk::metrics::data::AggregatedMetrics;
+use opentelemetry_sdk::metrics::data::MetricData;
 use pretty_assertions::assert_eq;
 use serde_json::Value;
 use serde_json::json;
 use sha1::Digest;
 use tempfile::TempDir;
+use test_case::test_case;
 use tokio::time::Duration;
 use tokio::time::Instant;
 use toml::toml;
-use wiremock::Mock;
+use tracing::Level;
+use tracing_subscriber::fmt::format::FmtSpan;
+use tracing_test::internal::MockWriter;
 use wiremock::MockServer;
-use wiremock::Request;
-use wiremock::ResponseTemplate;
-use wiremock::matchers::method;
-use wiremock::matchers::path_regex;
+
+#[path = "skills_extension/cloud_skill_tests.rs"]
+mod cloud_skill_tests;
+
+#[path = "skills_extension/cloud_lifecycle_tests.rs"]
+mod cloud_lifecycle_tests;
 
 struct StaticSkillProvider {
     catalog: SkillCatalog,
     main_prompt_contents: Option<String>,
 }
 
-struct CatalogSkillProvider {
-    catalog: SkillCatalog,
+pub(super) struct CatalogSkillProvider {
+    pub(super) catalog: SkillCatalog,
+}
+
+struct PausedCatalogSkillProvider {
+    inner: CatalogSkillProvider,
+    first_discovery: AtomicBool,
+    started: tokio::sync::mpsc::UnboundedSender<String>,
+    resume: tokio::sync::Semaphore,
+}
+
+impl SkillProvider for PausedCatalogSkillProvider {
+    fn list(&self, query: SkillListQuery) -> SkillProviderFuture<'_, SkillCatalog> {
+        Box::pin(async move {
+            if query.host_snapshot.is_none() {
+                return Ok(SkillCatalog::default());
+            }
+            if self.first_discovery.swap(/*val*/ false, Ordering::SeqCst) {
+                self.started
+                    .send(query.turn_id.clone())
+                    .expect("discovery receiver");
+                self.resume
+                    .acquire()
+                    .await
+                    .expect("resume discovery")
+                    .forget();
+            }
+            self.inner.list(query).await
+        })
+    }
+
+    fn read<'a>(
+        &'a self,
+        request: SkillReadRequest<'a>,
+    ) -> SkillProviderFuture<'a, SkillReadResult> {
+        self.inner.read(request)
+    }
+
+    fn search(&self, request: SkillSearchRequest) -> SkillProviderFuture<'_, SkillSearchResult> {
+        self.inner.search(request)
+    }
 }
 
 #[derive(Debug)]
@@ -120,7 +220,10 @@ impl SkillProvider for StaticSkillProvider {
         Box::pin(async move { Ok(catalog) })
     }
 
-    fn read(&self, request: SkillReadRequest) -> SkillProviderFuture<'_, SkillReadResult> {
+    fn read<'a>(
+        &'a self,
+        request: SkillReadRequest<'a>,
+    ) -> SkillProviderFuture<'a, SkillReadResult> {
         let result = self
             .main_prompt_contents
             .clone()
@@ -144,7 +247,10 @@ impl SkillProvider for CatalogSkillProvider {
         Box::pin(async { Ok(self.catalog.clone()) })
     }
 
-    fn read(&self, _request: SkillReadRequest) -> SkillProviderFuture<'_, SkillReadResult> {
+    fn read<'a>(
+        &'a self,
+        _request: SkillReadRequest<'a>,
+    ) -> SkillProviderFuture<'a, SkillReadResult> {
         Box::pin(async {
             Err(SkillProviderError::new(
                 "production-flow catalog test does not read skills",
@@ -210,6 +316,7 @@ const EXECUTOR_CATALOG: [(&str, &str); 6] = [
 
 fn executor_catalog(skills: &[(&str, &str)]) -> SkillCatalog {
     SkillCatalog {
+        is_partial: false,
         entries: skills
             .iter()
             .map(|(name, description)| {
@@ -259,8 +366,9 @@ fn catalog_extensions(
     install_with_providers(&mut extensions, providers, |config: &Config| {
         SkillsExtensionConfig {
             include_instructions: config.include_skill_instructions,
+            max_context_tokens: config.skill_max_context_tokens,
             bundled_skills_enabled: false,
-            orchestrator_skills_enabled: false,
+            cloud_skill_enabled: false,
             shadow_selection_enabled: false,
         }
     });
@@ -450,16 +558,10 @@ async fn rendered_catalogs_for_turns(
     let mut client_warning_messages = Vec::new();
     for _ in 0..turn_count {
         test.codex
-            .submit(Op::UserInput {
-                items: vec![UserInput::Text {
-                    text: "Inspect the available skills.".to_string(),
-                    text_elements: Vec::new(),
-                }],
-                final_output_json_schema: None,
-                responsesapi_client_metadata: None,
-                additional_context: Default::default(),
-                thread_settings: Default::default(),
-            })
+            .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+                text: "Inspect the available skills.".to_string(),
+                text_elements: Vec::new(),
+            }]))
             .await?;
         loop {
             match core_test_support::wait_for_event(&test.codex, |_| true).await {
@@ -541,8 +643,9 @@ async fn capability_sections_render_in_order_with_host_repo_and_plugin_skills() 
     let mut extensions = ExtensionRegistryBuilder::<Config>::new();
     install(&mut extensions, |config: &Config| SkillsExtensionConfig {
         include_instructions: config.include_skill_instructions,
+        max_context_tokens: config.skill_max_context_tokens,
         bundled_skills_enabled: config.bundled_skills_enabled(),
-        orchestrator_skills_enabled: config.orchestrator_skills_enabled,
+        cloud_skill_enabled: config.cloud_skill_enabled,
         shadow_selection_enabled: config.features.enabled(Feature::SkillSearch),
     });
     let mut builder = test_codex()
@@ -553,7 +656,7 @@ async fn capability_sections_render_in_order_with_host_repo_and_plugin_skills() 
             let skill_dir = cwd.join(".agents/skills/repo-search");
             fs.create_directory(
                 &PathUri::from_host_native_path(&skill_dir)?,
-                CreateDirectoryOptions { recursive: true },
+                CreateDirectoryOptions { recursive: true, follow_symlinks: true },
                 /*sandbox*/ None,
             )
             .await?;
@@ -563,7 +666,7 @@ async fn capability_sections_render_in_order_with_host_repo_and_plugin_skills() 
                     "---\nname: repo-search\ndescription: inspect repo data\n---\n\n{REPO_SKILL_BODY}\n"
                 )
                 .into_bytes(),
-                /*sandbox*/ None,
+                Default::default(), /*sandbox*/ None,
             )
             .await?;
             Ok(())
@@ -587,30 +690,24 @@ async fn capability_sections_render_in_order_with_host_repo_and_plugin_skills() 
         .to_path_buf();
 
     test.codex
-        .submit(Op::UserInput {
-            items: vec![
-                UserInput::Text {
-                    text: "use all skills".to_string(),
-                    text_elements: Vec::new(),
-                },
-                UserInput::Skill {
-                    name: "host-search".to_string(),
-                    path: host_skill_path.clone(),
-                },
-                UserInput::Skill {
-                    name: "repo-search".to_string(),
-                    path: repo_skill_path.clone(),
-                },
-                UserInput::Skill {
-                    name: "sample:sample-search".to_string(),
-                    path: plugin_skill_path.clone(),
-                },
-            ],
-            final_output_json_schema: None,
-            responsesapi_client_metadata: None,
-            additional_context: Default::default(),
-            thread_settings: Default::default(),
-        })
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![
+            UserInput::Text {
+                text: "use all skills".to_string(),
+                text_elements: Vec::new(),
+            },
+            UserInput::Skill {
+                name: "host-search".to_string(),
+                path: host_skill_path.clone(),
+            },
+            UserInput::Skill {
+                name: "repo-search".to_string(),
+                path: repo_skill_path.clone(),
+            },
+            UserInput::Skill {
+                name: "sample:sample-search".to_string(),
+                path: plugin_skill_path.clone(),
+            },
+        ]))
         .await?;
 
     core_test_support::wait_for_event(&test.codex, |event| {
@@ -718,16 +815,10 @@ async fn agent_plugin_skill_prompt_stays_bounded_without_skills_extension() -> R
     let test = builder.build_with_auto_env(&server).await?;
 
     test.codex
-        .submit(Op::UserInput {
-            items: vec![UserInput::Skill {
-                name: "acme.tools:review".into(),
-                path: skill_path,
-            }],
-            final_output_json_schema: None,
-            responsesapi_client_metadata: None,
-            additional_context: Default::default(),
-            thread_settings: Default::default(),
-        })
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Skill {
+            name: "acme.tools:review".into(),
+            path: skill_path,
+        }]))
         .await?;
     let warning = core_test_support::wait_for_event(&test.codex, |event| {
         matches!(
@@ -792,22 +883,16 @@ async fn explicit_skill_prompt_precedes_plugin_instructions() -> Result<()> {
     let test = builder.build_with_auto_env(&server).await?;
 
     test.codex
-        .submit(Op::UserInput {
-            items: vec![
-                UserInput::Skill {
-                    name: "sample:sample-search".to_string(),
-                    path: skill_path,
-                },
-                UserInput::Mention {
-                    name: "sample".to_string(),
-                    path: "plugin://sample@test".to_string(),
-                },
-            ],
-            final_output_json_schema: None,
-            responsesapi_client_metadata: None,
-            additional_context: Default::default(),
-            thread_settings: Default::default(),
-        })
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![
+            UserInput::Skill {
+                name: "sample:sample-search".to_string(),
+                path: skill_path,
+            },
+            UserInput::Mention {
+                name: "sample".to_string(),
+                path: "plugin://sample@test".to_string(),
+            },
+        ]))
         .await?;
     core_test_support::wait_for_event(&test.codex, |event| {
         matches!(event, EventMsg::TurnComplete(_))
@@ -840,356 +925,6 @@ async fn explicit_skill_prompt_precedes_plugin_instructions() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn explicit_only_orchestrator_skill_is_hidden_but_can_be_invoked() -> Result<()> {
-    skip_if_no_network!(Ok(()));
-
-    const SKILL_PACKAGE: &str = "skill://demo/explicit-only";
-    const MAIN_RESOURCE: &str = "skill://demo/explicit-only/SKILL.md";
-    const REFERENCED_RESOURCE: &str = "skill://demo/explicit-only/references/guide.md";
-    const REFERENCED_CONTENTS: &str = "# Referenced guide";
-    const READ_CALL_ID: &str = "read-explicit-only-resource";
-    const MAIN_READ_CALL_ID: &str = "read-explicit-only-main";
-    const REPEATED_MAIN_READ_CALL_ID: &str = "read-explicit-only-main-again";
-    const INVALID_CURSOR_CALL_ID: &str = "read-explicit-only-invalid-cursor";
-    const MISSING_PACKAGE_CALL_ID: &str = "read-missing-package";
-
-    let server = responses::start_mock_server().await;
-    let apps_server = AppsTestServer::mount(&server).await?;
-    let response = responses::mount_sse_sequence(
-        &server,
-        vec![
-            sse(vec![
-                ev_response_created("resp-1"),
-                responses::ev_function_call_with_namespace(
-                    READ_CALL_ID,
-                    "skills",
-                    "read",
-                    &json!({
-                        "package": SKILL_PACKAGE,
-                        "authority": {
-                            "kind": "orchestrator",
-                        },
-                        "resource": REFERENCED_RESOURCE,
-                    })
-                    .to_string(),
-                ),
-                ev_completed("resp-1"),
-            ]),
-            sse(vec![ev_response_created("resp-2"), ev_completed("resp-2")]),
-            sse(vec![
-                ev_response_created("resp-3"),
-                responses::ev_function_call_with_namespace(
-                    MAIN_READ_CALL_ID,
-                    "skills",
-                    "read",
-                    &json!({ "package": SKILL_PACKAGE }).to_string(),
-                ),
-                responses::ev_function_call_with_namespace(
-                    REPEATED_MAIN_READ_CALL_ID,
-                    "skills",
-                    "read",
-                    &json!({ "package": SKILL_PACKAGE, "resource": MAIN_RESOURCE }).to_string(),
-                ),
-                responses::ev_function_call_with_namespace(
-                    INVALID_CURSOR_CALL_ID,
-                    "skills",
-                    "read",
-                    &json!({ "package": SKILL_PACKAGE, "cursor": "invalid" }).to_string(),
-                ),
-                responses::ev_function_call_with_namespace(
-                    MISSING_PACKAGE_CALL_ID,
-                    "skills",
-                    "read",
-                    &json!({ "package": "skill://demo/missing" }).to_string(),
-                ),
-                ev_completed("resp-3"),
-            ]),
-            sse(vec![ev_response_created("resp-4"), ev_completed("resp-4")]),
-        ],
-    )
-    .await;
-
-    Mock::given(method("POST"))
-        .and(path_regex("^/api/codex/ps/mcp/?$"))
-        .and(|request: &Request| {
-            serde_json::from_slice::<Value>(&request.body).is_ok_and(|body| {
-                matches!(
-                    body["method"].as_str(),
-                    Some("resources/list" | "resources/read")
-                )
-            })
-        })
-        .respond_with(|request: &Request| {
-            let body: Value = serde_json::from_slice(&request.body)
-                .expect("MCP resource request should be valid JSON");
-            let result = match body["method"].as_str() {
-                Some("resources/list") => {
-                    let resources = [
-                        ("visible", Some(json!(true))),
-                        ("explicit-only", Some(json!(false))),
-                        ("missing-policy", None),
-                        ("non-boolean-policy", Some(json!("false"))),
-                    ]
-                    .map(|(name, allow_implicit_invocation)| {
-                        let mut metadata = json!({
-                            "plugin_name": "demo",
-                            "skill_name": name,
-                        });
-                        if let Some(allow_implicit_invocation) = allow_implicit_invocation {
-                            metadata["allow_implicit_invocation"] = allow_implicit_invocation;
-                        }
-                        json!({
-                            "name": name,
-                            "uri": format!("skill://demo/{name}"),
-                            "mimeType": "mcp/skill",
-                            "_meta": metadata,
-                        })
-                    });
-                    json!({ "resources": resources })
-                }
-                Some("resources/read") => {
-                    let uri = body["params"]["uri"]
-                        .as_str()
-                        .expect("MCP resource read should include a resource URI");
-                    let contents = match uri {
-                        MAIN_RESOURCE => {
-                            format!("# Explicit-only instructions\nRead {REFERENCED_RESOURCE}.")
-                        }
-                        REFERENCED_RESOURCE => REFERENCED_CONTENTS.to_string(),
-                        _ => unreachable!("unexpected MCP resource URI: {uri}"),
-                    };
-                    json!({
-                        "contents": [{
-                            "uri": uri,
-                            "mimeType": "text/markdown",
-                            "text": contents,
-                        }],
-                    })
-                }
-                method => unreachable!("unexpected MCP resource method: {method:?}"),
-            };
-            ResponseTemplate::new(/*status*/ 200).set_body_json(json!({
-                "jsonrpc": "2.0",
-                "id": body["id"],
-                "result": result,
-            }))
-        })
-        .with_priority(/*p*/ 1)
-        .mount(&server)
-        .await;
-
-    let mut extensions = ExtensionRegistryBuilder::new();
-    install_with_providers(
-        &mut extensions,
-        SkillProviders::new()
-            .with_orchestrator_provider(Arc::new(OrchestratorSkillProvider::new())),
-        |config: &Config| SkillsExtensionConfig {
-            include_instructions: config.include_skill_instructions,
-            bundled_skills_enabled: false,
-            orchestrator_skills_enabled: true,
-            shadow_selection_enabled: false,
-        },
-    );
-    let mut builder = apps_enabled_builder(apps_server.chatgpt_base_url)
-        // Local executors disable orchestrator skill discovery.
-        .with_exec_server_url("none")
-        .with_extensions(Arc::new(extensions.build()))
-        .with_config(|config| {
-            config.include_skill_instructions = true;
-            config.orchestrator_skills_enabled = true;
-        });
-    let test = builder.build_with_auto_env(&server).await?;
-    wait_for_mcp_server(&test.codex, CODEX_APPS_MCP_SERVER_NAME).await?;
-
-    test.submit_turn("Use $demo:explicit-only.").await?;
-
-    let requests = response.requests();
-    assert_eq!(requests.len(), 2);
-    let request = &requests[0];
-    let developer_messages = request.message_input_texts("developer");
-    for name in ["visible", "missing-policy", "non-boolean-policy"] {
-        let catalog_entry = format!("- demo:{name}:");
-        assert!(
-            developer_messages
-                .iter()
-                .any(|message| message.contains(&catalog_entry)),
-            "model-visible skills should include `{name}`: {developer_messages:?}"
-        );
-    }
-    assert!(
-        developer_messages
-            .iter()
-            .all(|message| !message.contains("- demo:explicit-only:")),
-        "model-visible skills should omit the explicit-only skill: {developer_messages:?}"
-    );
-    let user_messages = request.message_input_texts("user");
-    let skill_instructions = user_messages
-        .iter()
-        .find(|message| {
-            message.contains("<name>demo:explicit-only</name>")
-                && message.contains("# Explicit-only instructions")
-                && message.contains(REFERENCED_RESOURCE)
-        })
-        .expect("explicit invocation should inject the hidden skill instructions and reference");
-    let resource_access = skill_instructions
-        .split_once("<resource_access>")
-        .and_then(|(_, remainder)| remainder.split_once("</resource_access>"))
-        .map(|(metadata, _)| metadata)
-        .expect("hidden orchestrator skills should include resource-access metadata");
-    assert_eq!(
-        serde_json::from_str::<Value>(resource_access)?,
-        json!({
-            "authority": { "kind": "orchestrator" },
-            "package": SKILL_PACKAGE,
-            "main_resource": MAIN_RESOURCE,
-        })
-    );
-    assert_eq!(
-        serde_json::from_str::<Value>(
-            &requests[1]
-                .function_call_output_text(READ_CALL_ID)
-                .expect("skills.read should return the referenced resource"),
-        )?,
-        json!({
-            "resource": REFERENCED_RESOURCE,
-            "contents": REFERENCED_CONTENTS,
-            "next_cursor": null,
-        })
-    );
-    let events = wait_for_analytics_events(&server, "skill_invocation", /*expected_count*/ 1).await;
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0]["skill_name"], "demo:explicit-only");
-    assert_eq!(events[0]["event_params"]["invoke_type"], "explicit");
-
-    test.submit_turn("Continue without explicitly selecting a skill.")
-        .await?;
-    let requests = response.requests();
-    assert_eq!(requests.len(), 4);
-    for call_id in [MAIN_READ_CALL_ID, REPEATED_MAIN_READ_CALL_ID] {
-        let output = requests[3]
-            .function_call_output_text(call_id)
-            .expect("skills.read should return the main resource");
-        assert_eq!(
-            serde_json::from_str::<Value>(&output)?["resource"],
-            MAIN_RESOURCE
-        );
-    }
-    for call_id in [INVALID_CURSOR_CALL_ID, MISSING_PACKAGE_CALL_ID] {
-        assert!(
-            requests[3].function_call_output_text(call_id).is_some(),
-            "failed skills.read should return a tool error for {call_id}"
-        );
-    }
-
-    let events = wait_for_analytics_events(&server, "skill_invocation", /*expected_count*/ 2).await;
-    assert_eq!(events.len(), 2, "repeated main reads must be deduplicated");
-    assert_eq!(events[1]["skill_name"], "demo:explicit-only");
-    assert_eq!(
-        events[1]["skill_id"],
-        format!("{:x}", sha1::Sha1::digest(MAIN_RESOURCE.as_bytes()))
-    );
-    assert_eq!(events[1]["event_params"]["invoke_type"], "implicit");
-
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn production_turn_aliases_discovered_singleton_orchestrator_root() -> Result<()> {
-    skip_if_no_network!(Ok(()));
-
-    const SKILL_ROOT: &str = "skill://plugin_connector_1p_2330815c823c8191941e5dc465bb899f";
-
-    let server = responses::start_mock_server().await;
-    let apps_server = AppsTestServer::mount(&server).await?;
-    let response = mount_sse_once(
-        &server,
-        sse(vec![ev_response_created("resp-1"), ev_completed("resp-1")]),
-    )
-    .await;
-
-    Mock::given(method("POST"))
-        .and(path_regex("^/api/codex/ps/mcp/?$"))
-        .and(|request: &Request| {
-            serde_json::from_slice::<Value>(&request.body)
-                .is_ok_and(|body| body["method"].as_str() == Some("resources/list"))
-        })
-        .respond_with(|request: &Request| {
-            let body: Value = serde_json::from_slice(&request.body)
-                .expect("MCP resource request should be valid JSON");
-            ResponseTemplate::new(/*status*/ 200).set_body_json(json!({
-                "jsonrpc": "2.0",
-                "id": body["id"],
-                "result": {
-                    "resources": [{
-                        "name": "search",
-                        "uri": format!("{SKILL_ROOT}/search"),
-                        "description": "Search company knowledge.",
-                        "mimeType": "mcp/skill",
-                        "_meta": {
-                            "plugin_name": "demo",
-                            "skill_name": "search",
-                            "allow_implicit_invocation": true,
-                        },
-                    }],
-                },
-            }))
-        })
-        .with_priority(/*p*/ 1)
-        .mount(&server)
-        .await;
-
-    let mut extensions = ExtensionRegistryBuilder::new();
-    install_with_providers(
-        &mut extensions,
-        SkillProviders::new()
-            .with_orchestrator_provider(Arc::new(OrchestratorSkillProvider::new())),
-        |config: &Config| SkillsExtensionConfig {
-            include_instructions: config.include_skill_instructions,
-            bundled_skills_enabled: false,
-            orchestrator_skills_enabled: true,
-            shadow_selection_enabled: false,
-        },
-    );
-    let mut builder = apps_enabled_builder(apps_server.chatgpt_base_url)
-        .with_exec_server_url("none")
-        .with_extensions(Arc::new(extensions.build()))
-        .with_model_info_override("gpt-5.5", |model_info| {
-            model_info.context_window = Some(1_000);
-            model_info.max_context_window = None;
-        })
-        .with_config(|config| {
-            config.include_skill_instructions = true;
-            config.orchestrator_skills_enabled = true;
-        });
-    let test = builder.build_with_auto_env(&server).await?;
-    wait_for_mcp_server(&test.codex, CODEX_APPS_MCP_SERVER_NAME).await?;
-
-    test.submit_turn("Inspect the available skills.").await?;
-
-    let developer_text = response
-        .single_request()
-        .message_input_texts("developer")
-        .join("\n");
-    assert!(
-        developer_text.contains(&format!("- `o0` = `{SKILL_ROOT}`")),
-        "model request should include the discovered orchestrator root: {developer_text}"
-    );
-    assert!(
-        developer_text.lines().any(|line| {
-            line.starts_with("- demo:search:")
-                && line.ends_with("(orchestrator package: o0/search)")
-        }),
-        "model request should include the aliased orchestrator skill: {developer_text}"
-    );
-    assert!(
-        developer_text.contains("- Root aliases: Expand short locators"),
-        "model request should explain how to expand resource aliases: {developer_text}"
-    );
-
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn production_turn_aliases_executor_skill_roots() -> Result<()> {
     const SKILL_ROOT: &str =
         "skill://integration-executor/workspace/plugins/cache/executor-plugin/1.0.0/skills";
@@ -1201,6 +936,7 @@ async fn production_turn_aliases_executor_skill_roots() -> Result<()> {
     )
     .await;
     let catalog = SkillCatalog {
+        is_partial: false,
         entries: ["search", "review", "summarize"]
             .into_iter()
             .map(|name| {
@@ -1239,30 +975,966 @@ async fn production_turn_aliases_executor_skill_roots() -> Result<()> {
         "model request should include the executor skill root: {developer_text}"
     );
     assert!(
-        developer_text.contains("environment resource: e0/search/SKILL.md"),
+        developer_text.contains("executor package: e0/search"),
         "model request should include the aliased executor skill: {developer_text}"
     );
     let executor_catalog = developer_text
         .split("<skills_instructions>")
         .filter_map(|fragment| fragment.split_once("</skills_instructions>"))
         .map(|(fragment, _)| fragment)
-        .find(|fragment| fragment.contains("environment resource: e0/search/SKILL.md"))
+        .find(|fragment| fragment.contains("executor package: e0/search"))
         .expect("model request should include an executor skills catalog");
+    assert!(
+        executor_catalog.contains("Read a skill package directly with `skills.read"),
+        "Sol should receive direct-read instructions for executor skills: {executor_catalog}"
+    );
     assert!(
         !executor_catalog.contains("### How to use skills"),
         "Sol should omit optional skill usage instructions: {executor_catalog}"
     );
     assert!(
-        !executor_catalog.contains("- Root aliases: Expand short locators"),
+        !executor_catalog.contains("- Root aliases: Pass short package locators directly"),
         "Sol should not include optional resource-alias instructions: {executor_catalog}"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn opted_in_executor_provider_skips_host_discovery_but_injects_discovered_skill() -> Result<()>
+{
+    skip_if_no_network!(Ok(()));
+    skip_if_wine_exec!(
+        Ok(()),
+        "executor-backed repo skills require matching host and executor path conventions"
+    );
+
+    const AMBIENT_SKILL_NAME: &str = "ambient-repo";
+    const AMBIENT_SKILL_BODY: &str = "AMBIENT_REPO_SKILL_SHOULD_NOT_BE_LOADED";
+    const HOST_SKILL_NAME: &str = "ambient-home";
+    const HOST_SKILL_DESCRIPTION: &str = "NON_REPO_HOST_SKILL_SHOULD_NOT_BE_LOADED";
+    const EXECUTOR_SKILL_NAME: &str = "selected-executor";
+    const EXECUTOR_SKILL_BODY: &str = "SELECTED_EXECUTOR_SKILL_REMAINS_AVAILABLE";
+    const EXECUTOR_ROOT_ID: &str = "selected-capabilities";
+
+    let buffer: &'static Mutex<Vec<u8>> = Box::leak(Box::new(Mutex::new(Vec::new())));
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(Level::TRACE)
+        .with_span_events(FmtSpan::NEW)
+        .with_writer(MockWriter::new(buffer))
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let server = responses::start_mock_server().await;
+    let websocket_server = start_websocket_server(vec![vec![
+        vec![ev_response_created("warm-1"), ev_completed("warm-1")],
+        vec![ev_response_created("resp-1"), ev_completed("resp-1")],
+        vec![ev_response_created("resp-2"), ev_completed("resp-2")],
+    ]])
+    .await;
+    let codex_home = Arc::new(TempDir::new()?);
+    write_host_skills(
+        codex_home.path(),
+        &[(HOST_SKILL_NAME, HOST_SKILL_DESCRIPTION)],
+    )?;
+    let host_skill_path = codex_home
+        .path()
+        .join("skills")
+        .join(HOST_SKILL_NAME)
+        .join("SKILL.md");
+    let mut extensions = ExtensionRegistryBuilder::<Config>::new();
+    install_with_providers(
+        &mut extensions,
+        SkillProviders::new().with_executor_provider(Arc::new(
+            ExecutorSkillProvider::new_with_restriction_product(
+                Arc::new(EnvironmentManager::default_for_tests()),
+                /*restriction_product*/ None,
+            ),
+        )),
+        |config: &Config| SkillsExtensionConfig {
+            include_instructions: config.include_skill_instructions,
+            max_context_tokens: config.skill_max_context_tokens,
+            bundled_skills_enabled: false,
+            cloud_skill_enabled: false,
+            shadow_selection_enabled: false,
+        },
+    );
+    let mut builder = test_codex()
+        .with_home(codex_home)
+        .with_extensions(Arc::new(extensions.build()))
+        .with_workspace_setup(|cwd, fs| async move {
+            for (skill_dir, name, description, body) in [
+                (
+                    cwd.join(".agents/skills").join(AMBIENT_SKILL_NAME),
+                    AMBIENT_SKILL_NAME,
+                    "Ambient repository skill.",
+                    AMBIENT_SKILL_BODY,
+                ),
+                (
+                    cwd.join("selected-capabilities").join(EXECUTOR_SKILL_NAME),
+                    EXECUTOR_SKILL_NAME,
+                    "Selected executor skill.",
+                    EXECUTOR_SKILL_BODY,
+                ),
+            ] {
+                fs.create_directory(
+                    &PathUri::from_host_native_path(&skill_dir)?,
+                    CreateDirectoryOptions {
+                        recursive: true,
+                        follow_symlinks: true,
+                    },
+                    /*sandbox*/ None,
+                )
+                .await?;
+                fs.write_file(
+                    &PathUri::from_host_native_path(skill_dir.join("SKILL.md"))?,
+                    format!("---\nname: {name}\ndescription: {description}\n---\n\n{body}\n")
+                        .into_bytes(),
+                    Default::default(),
+                    /*sandbox*/ None,
+                )
+                .await?;
+            }
+            Ok(())
+        })
+        .with_config(|config| {
+            configure_catalog_test(config);
+            config
+                .features
+                .enable(Feature::SkipHostSkillDiscovery)
+                .expect("host skill discovery opt-out should be configurable");
+        });
+    let test = builder.build_with_auto_env(&server).await?;
+    let environment = test.executor_environment().selection().clone();
+    let executor_skill_root = SelectedCapabilityRoot {
+        id: EXECUTOR_ROOT_ID.to_string(),
+        location: CapabilityRootLocation::Environment {
+            environment_id: environment.environment_id.clone(),
+            path: environment.cwd.join("selected-capabilities")?,
+        },
+    };
+    let mut thread_extension_init = ExtensionDataInit::default();
+    thread_extension_init.insert(vec![executor_skill_root]);
+    let mut executor_config = test.config.clone();
+    executor_config.model_provider.base_url = Some(format!("{}/v1", websocket_server.uri()));
+    executor_config.model_provider.supports_websockets = true;
+    let executor_thread = test
+        .thread_manager
+        .start_thread(StartThreadOptions {
+            // Keep the trace fixture's legacy mode: paginated SQLite workers can close
+            // spans through a different subscriber than this test's scoped collector.
+            history_mode: Some(codex_protocol::protocol::ThreadHistoryMode::Legacy),
+            environments: Some(vec![environment.clone().into_request()]),
+            thread_extension_init,
+            ..StartThreadOptions::new(executor_config)
+        })
+        .await?;
+    let executor_skill_path = environment
+        .cwd
+        .join("selected-capabilities")?
+        .join(EXECUTOR_SKILL_NAME)?
+        .join("SKILL.md")?;
+    let normalized_executor_skill_path = executor_skill_path
+        .inferred_native_path_string()
+        .replace('\\', "/");
+    let normalized_executor_skill_path = normalized_executor_skill_path.trim_start_matches('/');
+    let executor_skill_locator =
+        format!("skill://{EXECUTOR_ROOT_ID}/{normalized_executor_skill_path}");
+
+    let prewarm = tokio::time::timeout(
+        Duration::from_secs(10),
+        websocket_server.wait_for_request(/*connection_index*/ 0, /*request_index*/ 0),
+    )
+    .await?
+    .body_json();
+    assert_eq!(prewarm["generate"].as_bool(), Some(false));
+
+    // Prewarm already materialized this file through DiscoverV1. Both turns must use that
+    // snapshot for catalog metadata and instruction reads instead of rescanning the executor.
+    test.fs()
+        .remove(
+            &executor_skill_path,
+            RemoveOptions {
+                recursive: false,
+                force: false,
+                follow_symlinks: true,
+            },
+            /*sandbox*/ None,
+        )
+        .await?;
+
+    for turn in ["first", "next"] {
+        executor_thread
+            .thread
+            .start_or_steer_turn(TurnInputRequest::user_input(vec![
+                UserInput::Text {
+                    text: format!(
+                        "For the {turn} turn, use ${AMBIENT_SKILL_NAME}, ${HOST_SKILL_NAME}, and ${EXECUTOR_SKILL_NAME}."
+                    ),
+                    text_elements: Vec::new(),
+                },
+                UserInput::Skill {
+                    name: HOST_SKILL_NAME.to_string(),
+                    path: host_skill_path.clone(),
+                },
+                // Executor skills are authority-scoped resources, not host filesystem paths.
+                UserInput::Mention {
+                    name: EXECUTOR_SKILL_NAME.to_string(),
+                    path: executor_skill_locator.clone(),
+                },
+            ]))
+            .await?;
+        core_test_support::wait_for_event(&executor_thread.thread, |event| {
+            matches!(event, EventMsg::TurnComplete(_))
+        })
+        .await;
+    }
+
+    let requests = websocket_server.single_connection();
+    assert_eq!(requests.len(), 3);
+    for (index, request) in requests.iter().skip(1).enumerate() {
+        let request = request.body_json();
+        let message_text = |role| {
+            request["input"]
+                .as_array()
+                .expect("response.create input array")
+                .iter()
+                .filter(|item| item["role"].as_str() == Some(role))
+                .flat_map(|item| item["content"].as_array().into_iter().flatten())
+                .filter_map(|part| part["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let developer_text = message_text("developer");
+        let user_text = message_text("user");
+        // Later websocket requests can omit previously sent developer context.
+        if index == 0 {
+            assert!(
+                developer_text.contains(EXECUTOR_SKILL_NAME),
+                "selected executor skill should remain advertised: {developer_text}"
+            );
+        }
+        assert!(
+            user_text.contains(&format!("<skill>\n<name>{EXECUTOR_SKILL_NAME}</name>"))
+                && user_text.contains(EXECUTOR_SKILL_BODY),
+            "turn {index} should inject the discovered executor skill: {user_text}"
+        );
+        assert!(
+            !developer_text.contains(AMBIENT_SKILL_NAME)
+                && !developer_text.contains(HOST_SKILL_NAME)
+                && !user_text.contains(AMBIENT_SKILL_BODY)
+                && !user_text.contains(HOST_SKILL_DESCRIPTION)
+                && !user_text.contains(&format!("<skill>\n<name>{AMBIENT_SKILL_NAME}</name>"))
+                && !user_text.contains(&format!("<skill>\n<name>{HOST_SKILL_NAME}</name>")),
+            "turn {index} must not load repository or non-repository host skills; developer: {developer_text}; user: {user_text}"
+        );
+    }
+
+    executor_thread.thread.shutdown_and_wait().await?;
+    test.codex.shutdown_and_wait().await?;
+    websocket_server.shutdown().await;
+
+    let logs = String::from_utf8(buffer.lock().unwrap().clone())?;
+    for span in [
+        "startup_prewarm",
+        "turn_context.build",
+        "capability_roots.snapshot_for_step",
+        "skills.executor.refresh_executor_catalog",
+    ] {
+        assert!(
+            logs.contains(span),
+            "expected positive trace control {span}"
+        );
+    }
+    assert!(
+        !logs.contains("skills_for_config"),
+        "session startup, prewarm, and both turns must bypass host discovery: {logs}"
     );
 
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn executor_only_provider_preserves_structured_repo_skill_without_discovery_opt_out()
+-> Result<()> {
+    skip_if_wine_exec!(
+        Ok(()),
+        "structured host skill inputs require matching host and executor path conventions"
+    );
+
+    const AMBIENT_SKILL_NAME: &str = "ambient-repo";
+    const AMBIENT_SKILL_BODY: &str = "AMBIENT_REPO_SKILL_REMAINS_AVAILABLE";
+
+    let server = responses::start_mock_server().await;
+    let response = mount_sse_once(
+        &server,
+        sse(vec![ev_response_created("resp-1"), ev_completed("resp-1")]),
+    )
+    .await;
+    let mut extensions = ExtensionRegistryBuilder::<Config>::new();
+    install_with_providers(
+        &mut extensions,
+        SkillProviders::new().with_executor_provider(Arc::new(
+            ExecutorSkillProvider::new_with_restriction_product(
+                Arc::new(EnvironmentManager::default_for_tests()),
+                /*restriction_product*/ None,
+            ),
+        )),
+        |config: &Config| SkillsExtensionConfig {
+            include_instructions: config.include_skill_instructions,
+            max_context_tokens: config.skill_max_context_tokens,
+            bundled_skills_enabled: false,
+            cloud_skill_enabled: false,
+            shadow_selection_enabled: false,
+        },
+    );
+    let mut builder = test_codex()
+        .with_extensions(Arc::new(extensions.build()))
+        .with_workspace_setup(|cwd, fs| async move {
+            let skill_dir = cwd.join(".agents/skills").join(AMBIENT_SKILL_NAME);
+            fs.create_directory(
+                &PathUri::from_host_native_path(&skill_dir)?,
+                CreateDirectoryOptions {
+                    recursive: true,
+                    follow_symlinks: true,
+                },
+                /*sandbox*/ None,
+            )
+            .await?;
+            fs.write_file(
+                &PathUri::from_host_native_path(skill_dir.join("SKILL.md"))?,
+                format!(
+                    "---\nname: {AMBIENT_SKILL_NAME}\ndescription: Ambient repository skill.\n---\n\n{AMBIENT_SKILL_BODY}\n"
+                )
+                .into_bytes(),
+                Default::default(),
+                /*sandbox*/ None,
+            )
+            .await?;
+            Ok(())
+        })
+        .with_config(configure_catalog_test);
+    let test = builder.build_with_auto_env(&server).await?;
+    assert!(
+        test.codex
+            .inspect_selected_capability_roots()
+            .ready_roots
+            .is_empty(),
+        "desktop sessions without selected capability roots must retain repository skills"
+    );
+    let ambient_skill_path = test
+        .executor_environment()
+        .cwd()
+        .join(".agents/skills")
+        .join(AMBIENT_SKILL_NAME)
+        .join("SKILL.md")
+        .to_path_buf();
+    let ambient_skill_path = test
+        .fs()
+        .canonicalize(
+            &PathUri::from_host_native_path(&ambient_skill_path)?,
+            /*sandbox*/ None,
+        )
+        .await?
+        .to_abs_path()?
+        .to_path_buf();
+
+    test.codex
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![
+            UserInput::Text {
+                text: format!("Use ${AMBIENT_SKILL_NAME}."),
+                text_elements: Vec::new(),
+            },
+            UserInput::Skill {
+                name: AMBIENT_SKILL_NAME.to_string(),
+                path: ambient_skill_path,
+            },
+        ]))
+        .await?;
+    core_test_support::wait_for_event(&test.codex, |event| {
+        matches!(event, EventMsg::TurnComplete(_))
+    })
+    .await;
+
+    let request = response.single_request();
+    let user_text = request.message_input_texts("user").join("\n");
+    assert!(
+        user_text.contains(&format!("<skill>\n<name>{AMBIENT_SKILL_NAME}</name>"))
+            && user_text.contains(AMBIENT_SKILL_BODY),
+        "desktop's structured absolute-path skill selection must remain available: {user_text}"
+    );
+
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum ExecutorReferenceRead {
+    Allowed,
+    Denied,
+    Granted,
+    Continuation,
+    EditedContinuation,
+    DeniedContinuation,
+}
+
+/// Live references and continuation pages use the step's captured permissions after discovery
+/// materialized the main prompt. Continuations preserve the cached snapshot across file edits.
+#[test_case(ExecutorReferenceRead::Allowed; "full disk read")]
+#[test_case(ExecutorReferenceRead::Denied; "denied reference")]
+#[test_case(ExecutorReferenceRead::Granted; "grant captured by the next model step")]
+#[test_case(ExecutorReferenceRead::Continuation; "unchanged continuation")]
+#[test_case(ExecutorReferenceRead::EditedContinuation; "edited continuation")]
+#[test_case(ExecutorReferenceRead::DeniedContinuation; "denied continuation")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn executor_skill_tool_reads_references_under_current_permissions(
+    read: ExecutorReferenceRead,
+) -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    if matches!(
+        read,
+        ExecutorReferenceRead::Denied
+            | ExecutorReferenceRead::Granted
+            | ExecutorReferenceRead::DeniedContinuation
+    ) {
+        skip_if_target_windows!(
+            Ok(()),
+            "restricted reads require the elevated Windows sandbox backend, unavailable in this fixture"
+        );
+    }
+
+    const REFERENCE_CONTENTS: &str = "Live executor reference instructions.";
+    let contents = match read {
+        ExecutorReferenceRead::Allowed
+        | ExecutorReferenceRead::Denied
+        | ExecutorReferenceRead::Granted => REFERENCE_CONTENTS.to_string(),
+        ExecutorReferenceRead::Continuation
+        | ExecutorReferenceRead::EditedContinuation
+        | ExecutorReferenceRead::DeniedContinuation => "reference line\n".repeat(800),
+    };
+    let restricted_path_access = match read {
+        ExecutorReferenceRead::Denied => FileSystemAccessMode::Deny,
+        ExecutorReferenceRead::Allowed
+        | ExecutorReferenceRead::Granted
+        | ExecutorReferenceRead::Continuation
+        | ExecutorReferenceRead::EditedContinuation
+        | ExecutorReferenceRead::DeniedContinuation => FileSystemAccessMode::Read,
+    };
+    let server = responses::start_mock_server().await;
+    let mut extensions = ExtensionRegistryBuilder::<Config>::new();
+    install_with_providers(
+        &mut extensions,
+        SkillProviders::new().with_executor_provider(Arc::new(
+            ExecutorSkillProvider::new_with_restriction_product(
+                Arc::new(EnvironmentManager::default_for_tests()),
+                /*restriction_product*/ None,
+            ),
+        )),
+        |config: &Config| SkillsExtensionConfig {
+            include_instructions: config.include_skill_instructions,
+            max_context_tokens: config.skill_max_context_tokens,
+            bundled_skills_enabled: false,
+            cloud_skill_enabled: false,
+            shadow_selection_enabled: false,
+        },
+    );
+    let mut builder = test_codex()
+        .with_extensions(Arc::new(extensions.build()))
+        .with_model_info_override("gpt-5.4", |model_info| {
+            model_info.truncation_policy = TruncationPolicyConfig::bytes(/*limit*/ 8192);
+        })
+        .with_config(configure_catalog_test);
+    let test = builder.build_with_auto_env(&server).await?;
+    let selection = test
+        .codex
+        .environment_selections()
+        .await
+        .into_iter()
+        .next()
+        .expect("thread should select an executor environment");
+    let file_system = test.fs();
+    let skill_dir = selection.cwd.join("skill")?;
+    file_system
+        .create_directory(
+            &skill_dir,
+            CreateDirectoryOptions {
+                recursive: true,
+                follow_symlinks: true,
+            },
+            /*sandbox*/ None,
+        )
+        .await?;
+    // Discovery retains the selected root's spelling, including macOS /var aliases.
+    // Only permission entries should use the canonical path.
+    let policy_skill_dir = file_system
+        .canonicalize(&skill_dir, /*sandbox*/ None)
+        .await?;
+    for (name, contents) in [
+        (
+            "SKILL.md",
+            "---\nname: skill\ndescription: Read executor references.\n---\n\nRead reference.md.\n",
+        ),
+        ("reference.md", contents.as_str()),
+    ] {
+        let directory = if name == "reference.md" && matches!(read, ExecutorReferenceRead::Granted)
+        {
+            &selection.cwd
+        } else {
+            &skill_dir
+        };
+        file_system
+            .write_file(
+                &directory.join(name)?,
+                contents.as_bytes().to_vec(),
+                Default::default(),
+                /*sandbox*/ None,
+            )
+            .await?;
+    }
+    if matches!(read, ExecutorReferenceRead::Granted) {
+        // The package directory must be listable for discovery. Put the reference outside it so
+        // it still requires a separate grant; create the link on the executor, including remotely.
+        let process = test
+            .executor_environment()
+            .environment()
+            .get_exec_backend()
+            .start(ExecParams {
+                process_id: ProcessId::from("link-grant-reference"),
+                metadata: None,
+                argv: ["/bin/ln", "-s", "../reference.md", "skill/reference.md"]
+                    .map(str::to_string)
+                    .to_vec(),
+                cwd: selection.cwd.clone(),
+                env_policy: None,
+                shell_snapshot: None,
+                env: Default::default(),
+                tty: false,
+                pipe_stdin: false,
+                arg0: None,
+                sandbox: None,
+                enforce_managed_network: false,
+                managed_network: None,
+                network_proxy: None,
+            })
+            .await?
+            .process;
+        let mut events = process.subscribe_events();
+        loop {
+            match events.recv().await? {
+                ExecProcessEvent::Exited { exit_code, .. } => {
+                    assert_eq!(exit_code, 0, "link the reference on the executor");
+                    break;
+                }
+                ExecProcessEvent::Output(_) => {}
+                event @ (ExecProcessEvent::Closed { .. } | ExecProcessEvent::Failed(_)) => {
+                    panic!("reference symlink process did not exit: {event:?}")
+                }
+            }
+        }
+    }
+    let package = format!(
+        "skill://reference-root/{}",
+        skill_dir
+            .inferred_native_path_string()
+            .replace('\\', "/")
+            .trim_start_matches('/')
+    );
+    let resource = format!("{package}/reference.md");
+    let mut thread_extension_init = ExtensionDataInit::new();
+    thread_extension_init.insert(vec![SelectedCapabilityRoot {
+        id: "reference-root".to_string(),
+        location: CapabilityRootLocation::Environment {
+            environment_id: selection.environment_id.clone(),
+            path: if matches!(read, ExecutorReferenceRead::Granted) {
+                skill_dir.clone()
+            } else {
+                selection.cwd.clone()
+            },
+        },
+    }]);
+    let mut config = test.config.clone();
+    if matches!(read, ExecutorReferenceRead::Granted) {
+        config.permissions.approval_policy = Constrained::allow_any(AskForApproval::OnRequest);
+        config.features.enable(Feature::RequestPermissionsTool)?;
+    }
+    let (root_access, restricted_path) = if matches!(read, ExecutorReferenceRead::Granted) {
+        (FileSystemAccessMode::Deny, policy_skill_dir.clone())
+    } else {
+        (
+            FileSystemAccessMode::Read,
+            policy_skill_dir.join("reference.md")?,
+        )
+    };
+    config
+        .permissions
+        .set_permission_profile(PermissionProfile::from_runtime_permissions(
+            &FileSystemSandboxPolicy::restricted(vec![
+                FileSystemSandboxEntry::new(
+                    FileSystemPath::Special {
+                        value: FileSystemSpecialPath::Root,
+                    },
+                    root_access,
+                ),
+                FileSystemSandboxEntry::new(
+                    FileSystemPath::Path {
+                        path: restricted_path,
+                    },
+                    restricted_path_access,
+                ),
+            ]),
+            NetworkSandboxPolicy::Restricted,
+        ))?;
+    let thread = test
+        .thread_manager
+        .start_thread(StartThreadOptions {
+            environments: Some(vec![selection.into_request()]),
+            thread_extension_init,
+            ..StartThreadOptions::new(config)
+        })
+        .await?;
+    let requested_permissions = RequestPermissionProfile {
+        file_system: Some(FileSystemPermissions::from_read_write_path_uris(
+            Some(vec![if matches!(read, ExecutorReferenceRead::Granted) {
+                policy_skill_dir
+                    .parent()
+                    .expect("skill directory has a parent")
+                    .join("reference.md")?
+            } else {
+                policy_skill_dir.join("reference.md")?
+            }]),
+            /*write*/ None,
+        )),
+        ..Default::default()
+    };
+    let mut response_sequence = Vec::new();
+    if matches!(read, ExecutorReferenceRead::Granted) {
+        // Separate responses ensure the denied read finishes before approval can be requested.
+        response_sequence.push(sse(vec![
+            ev_response_created("resp-before-grant"),
+            responses::ev_function_call_with_namespace(
+                "read-before-grant",
+                "skills",
+                "read",
+                &json!({"package": package, "resource": resource}).to_string(),
+            ),
+            ev_completed("resp-before-grant"),
+        ]));
+        response_sequence.push(sse(vec![
+            ev_response_created("resp-grant"),
+            responses::ev_function_call(
+                "grant-reference",
+                "request_permissions",
+                &json!({"reason": "Read", "permissions": requested_permissions}).to_string(),
+            ),
+            ev_completed("resp-grant"),
+        ]));
+    }
+    // The next model step captures any newly approved permissions.
+    response_sequence.push(sse(vec![
+        ev_response_created("resp-read"),
+        responses::ev_function_call_with_namespace(
+            "read-reference",
+            "skills",
+            "read",
+            &json!({ "package": package, "resource": resource }).to_string(),
+        ),
+        ev_completed("resp-read"),
+    ]));
+    response_sequence.push(sse(vec![
+        ev_response_created("resp-2"),
+        ev_completed("resp-2"),
+    ]));
+    let response = responses::mount_sse_sequence(&server, response_sequence).await;
+    thread
+        .thread
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+            text: "Read the executor skill reference.".to_string(),
+            text_elements: Vec::new(),
+        }]))
+        .await?;
+    if matches!(read, ExecutorReferenceRead::Granted) {
+        let event = wait_for_event(&thread.thread, |event| {
+            matches!(
+                event,
+                EventMsg::RequestPermissions(_) | EventMsg::TurnComplete(_)
+            )
+        })
+        .await;
+        let EventMsg::RequestPermissions(request) = event else {
+            panic!("expected request_permissions before completion: {event:?}");
+        };
+        thread
+            .thread
+            .submit(Op::RequestPermissionsResponse {
+                id: request.call_id,
+                response: RequestPermissionsResponse {
+                    permissions: requested_permissions,
+                    scope: PermissionGrantScope::Turn,
+                    strict_auto_review: false,
+                },
+            })
+            .await?;
+    }
+    wait_for_event(&thread.thread, |event| {
+        matches!(event, EventMsg::TurnComplete(_))
+    })
+    .await;
+    let output = response
+        .requests()
+        .last()
+        .expect("final model request includes the reference read")
+        .function_call_output_text("read-reference")
+        .expect("skills.read should return a tool result");
+    if matches!(read, ExecutorReferenceRead::Granted) {
+        assert_eq!(
+            response.requests()[1]
+                .function_call_output_text("read-before-grant")
+                .expect("the earlier skills.read should return a tool result"),
+            "failed to read skill resource",
+        );
+    }
+    if matches!(read, ExecutorReferenceRead::Denied) {
+        assert_eq!(output, "failed to read skill resource");
+    } else if matches!(
+        read,
+        ExecutorReferenceRead::Allowed | ExecutorReferenceRead::Granted
+    ) {
+        assert_eq!(
+            serde_json::from_str::<Value>(&output)?,
+            json!({
+                "resource": resource,
+                "contents": contents,
+                "skill_root": skill_dir.inferred_native_path_string(),
+                "next_cursor": null,
+            })
+        );
+    } else {
+        let page: Value = serde_json::from_str(&output)?;
+        let cursor = page["next_cursor"]
+            .as_str()
+            .expect("reference needs another page");
+        let first_contents = page["contents"].as_str().expect("first page contents");
+        assert_eq!(
+            page,
+            json!({
+                "resource": resource,
+                "contents": &contents[..first_contents.len()],
+                "skill_root": skill_dir.inferred_native_path_string(),
+                "next_cursor": cursor,
+            })
+        );
+        if matches!(read, ExecutorReferenceRead::EditedContinuation) {
+            file_system
+                .write_file(
+                    &skill_dir.join("reference.md")?,
+                    b"edited reference".to_vec(),
+                    Default::default(),
+                    /*sandbox*/ None,
+                )
+                .await?;
+        }
+        let response = responses::mount_sse_sequence(
+            &server,
+            vec![
+                sse(vec![
+                    ev_response_created("resp-3"),
+                    responses::ev_function_call_with_namespace(
+                        "continue-reference",
+                        "skills",
+                        "read",
+                        &json!({"package": package, "resource": resource, "cursor": cursor})
+                            .to_string(),
+                    ),
+                    ev_completed("resp-3"),
+                ]),
+                sse(vec![ev_response_created("resp-4"), ev_completed("resp-4")]),
+            ],
+        )
+        .await;
+        let mut input = TurnInputRequest::user_input(vec![UserInput::Text {
+            text: "Read the next page of the executor reference.".to_string(),
+            text_elements: Vec::new(),
+        }]);
+        if matches!(read, ExecutorReferenceRead::DeniedContinuation) {
+            let permissions = PermissionProfile::from_runtime_permissions(
+                &FileSystemSandboxPolicy::restricted(vec![
+                    FileSystemSandboxEntry::new(
+                        FileSystemPath::Special {
+                            value: FileSystemSpecialPath::Root,
+                        },
+                        FileSystemAccessMode::Read,
+                    ),
+                    FileSystemSandboxEntry::new(
+                        FileSystemPath::Path {
+                            path: policy_skill_dir.join("reference.md")?,
+                        },
+                        FileSystemAccessMode::Deny,
+                    ),
+                ]),
+                NetworkSandboxPolicy::Restricted,
+            );
+            let (sandbox_policy, permission_profile) =
+                turn_permission_fields(permissions, test.config.cwd.as_path());
+            input = input.with_thread_settings(ThreadSettingsOverrides {
+                sandbox_policy: Some(sandbox_policy),
+                permission_profile,
+                ..Default::default()
+            });
+        }
+        thread.thread.start_or_steer_turn(input).await?;
+        wait_for_event(&thread.thread, |event| {
+            matches!(event, EventMsg::TurnComplete(_))
+        })
+        .await;
+        let output = response.requests()[1]
+            .function_call_output_text("continue-reference")
+            .expect("skills.read continuation should return a tool result");
+        match read {
+            ExecutorReferenceRead::Continuation | ExecutorReferenceRead::EditedContinuation => {
+                assert_eq!(
+                    serde_json::from_str::<Value>(&output)?,
+                    json!({
+                        "resource": resource,
+                        "contents": &contents[first_contents.len()..],
+                        "skill_root": skill_dir.inferred_native_path_string(),
+                        "next_cursor": null,
+                    })
+                )
+            }
+            ExecutorReferenceRead::DeniedContinuation => {
+                assert_eq!(output, "failed to read skill resource")
+            }
+            ExecutorReferenceRead::Allowed
+            | ExecutorReferenceRead::Denied
+            | ExecutorReferenceRead::Granted => {
+                unreachable!("single-page cases handled above")
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Live executor prompts reject oversized resources without rewriting earlier injected content.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explicit_executor_skill_prompt_rejects_oversized_resource() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    const FIRST_BODY: &str = "Instructions from the allowed live read.";
+    let server = responses::start_mock_server().await;
+    let environment = test_env().await?;
+    let environment_id = environment.selection().environment_id.clone();
+    let skill_path = environment.selection().cwd.join("SKILL.md")?;
+    let file_system = environment.environment().get_filesystem();
+    file_system
+        .write_file(
+            &skill_path,
+            FIRST_BODY.as_bytes().to_vec(),
+            Default::default(),
+            /*sandbox*/ None,
+        )
+        .await?;
+    let catalog = SkillCatalog {
+        is_partial: false,
+        entries: vec![SkillCatalogEntry::new(
+            SkillPackageId("skill://prompt-limit/live".to_string()),
+            SkillAuthority::new(SkillSourceKind::Executor, "prompt-limit"),
+            "live",
+            "Read executor instructions.",
+            SkillResourceId::environment(
+                "skill://prompt-limit/live/SKILL.md",
+                &environment_id,
+                skill_path.clone(),
+            ),
+        )],
+        warnings: Vec::new(),
+    };
+    let environment_manager = match environment.exec_server_url() {
+        Some(url) => {
+            EnvironmentManager::create_for_tests(
+                Some(url.to_string()),
+                /*local_runtime_paths*/ None,
+            )
+            .await
+        }
+        None => EnvironmentManager::default_for_tests(),
+    };
+    let (event_tx, event_rx) = std::sync::mpsc::channel();
+    let mut extensions =
+        ExtensionRegistryBuilder::<Config>::with_event_sink(Arc::new(ChannelEventSink(event_tx)));
+    install_with_providers(
+        &mut extensions,
+        SkillProviders::new()
+            .with_executor_provider(Arc::new(CatalogSkillProvider { catalog }))
+            .with_executor_provider(Arc::new(
+                ExecutorSkillProvider::new_with_restriction_product(
+                    Arc::new(environment_manager),
+                    /*restriction_product*/ None,
+                ),
+            )),
+        |config: &Config| SkillsExtensionConfig {
+            include_instructions: config.include_skill_instructions,
+            max_context_tokens: config.skill_max_context_tokens,
+            bundled_skills_enabled: false,
+            cloud_skill_enabled: false,
+            shadow_selection_enabled: false,
+        },
+    );
+    let mut builder = test_codex()
+        .with_extensions(Arc::new(extensions.build()))
+        .with_config(configure_catalog_test);
+    let test = builder.build_with_environment(&server, environment).await?;
+    let first_response = mount_sse_once(
+        &server,
+        sse(vec![ev_response_created("resp-1"), ev_completed("resp-1")]),
+    )
+    .await;
+    test.submit_turn("$live").await?;
+    let expected_prompts = vec![format!(
+        "<skill>\n<name>live</name>\n<path>skill://prompt-limit/live/SKILL.md</path>\n{FIRST_BODY}\n</skill>"
+    )];
+    let first_prompts = first_response
+        .single_request()
+        .message_input_texts("user")
+        .into_iter()
+        .filter(|text| text.starts_with("<skill>"))
+        .collect::<Vec<_>>();
+    assert_eq!(first_prompts, expected_prompts);
+
+    file_system
+        .write_file(
+            &skill_path,
+            vec![b'x'; 1024 * 1024 + 1],
+            Default::default(),
+            /*sandbox*/ None,
+        )
+        .await?;
+    let second_response = mount_sse_once(
+        &server,
+        sse(vec![ev_response_created("resp-2"), ev_completed("resp-2")]),
+    )
+    .await;
+    test.submit_turn("$live").await?;
+    let prompts = second_response
+        .single_request()
+        .message_input_texts("user")
+        .into_iter()
+        .filter(|text| text.starts_with("<skill>"))
+        .collect::<Vec<_>>();
+    assert_eq!(prompts, expected_prompts);
+    let warnings = event_rx
+        .try_iter()
+        .filter_map(|event| match event {
+            CapturedExtensionEvent::Warning(warning) => Some(warning.message),
+            CapturedExtensionEvent::Event(_) => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(warnings, vec![
+        "Failed to load skill `live`: executor skill resource skill://prompt-limit/live/SKILL.md exceeds 1048576 bytes".to_string()
+    ]);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn executor_skill_invocation_is_environment_scoped_and_deduplicated() -> Result<()> {
-    skip_if_target_windows!(Ok(()), "executes a POSIX cat command");
     skip_if_remote!(Ok(()), "executor fixture uses a host-local skill path");
     skip_if_no_network!(Ok(()));
 
@@ -1279,6 +1951,7 @@ async fn executor_skill_invocation_is_environment_scoped_and_deduplicated() -> R
     std::fs::write(&skill_path, "executor skill contents\n")?;
     let skill_uri = PathUri::from_host_native_path(&skill_path)?;
     let catalog = SkillCatalog {
+        is_partial: false,
         entries: vec![
             SkillCatalogEntry::new(
                 SkillPackageId("skill://other-root/demo".to_string()),
@@ -1301,8 +1974,13 @@ async fn executor_skill_invocation_is_environment_scoped_and_deduplicated() -> R
         ],
         warnings: Vec::new(),
     };
+    let read_command = if cfg!(windows) {
+        format!("Get-Content -LiteralPath \"{}\"", skill_path.display())
+    } else {
+        format!("cat {}", skill_path.display())
+    };
     let command = json!({
-        "cmd": format!("cat {}", skill_path.display()),
+        "cmd": read_command,
         "login": false,
     })
     .to_string();
@@ -1329,11 +2007,6 @@ async fn executor_skill_invocation_is_environment_scoped_and_deduplicated() -> R
         .with_config(move |config| {
             configure_catalog_test(config);
             config.chatgpt_base_url = chatgpt_base_url;
-            config.use_experimental_unified_exec_tool = true;
-            config
-                .features
-                .enable(Feature::UnifiedExec)
-                .expect("unified exec should be configurable in tests");
         });
     let test = builder.build_with_auto_env(&server).await?;
     test.submit_turn("Read the executor skill twice.").await?;
@@ -1361,10 +2034,10 @@ async fn executor_skill_invocation_is_environment_scoped_and_deduplicated() -> R
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn production_turn_aliases_combined_skill_catalogs_under_shared_budget() -> Result<()> {
+async fn production_turn_aliases_catalogs_with_separate_cloud_budget() -> Result<()> {
     const EXECUTOR_ROOT: &str =
         "skill://integration-executor/workspace/plugins/cache/executor-plugin/1.0.0/skills";
-    const ORCHESTRATOR_ROOT: &str = "skill://plugin_connector_1p_2330815c823c8191941e5dc465bb899f";
+    const CLOUD_ROOT: &str = "skill://plugin_connector_1p_2330815c823c8191941e5dc465bb899f";
 
     let server = responses::start_mock_server().await;
     let response = mount_sse_once(
@@ -1388,6 +2061,7 @@ async fn production_turn_aliases_combined_skill_catalogs_under_shared_budget() -
 
     let resource_catalog =
         |kind: SkillSourceKind, authority: &str, root: &str, prefix: &str| SkillCatalog {
+            is_partial: false,
             entries: ["search", "review", "summarize"]
                 .into_iter()
                 .map(|suffix| {
@@ -1419,19 +2093,20 @@ async fn production_turn_aliases_combined_skill_catalogs_under_shared_budget() -
                     "executor",
                 ),
             }))
-            .with_orchestrator_provider(Arc::new(CatalogSkillProvider {
+            .with_cloud_provider(Arc::new(CatalogSkillProvider {
                 catalog: resource_catalog(
-                    SkillSourceKind::Orchestrator,
-                    "integration-orchestrator",
-                    ORCHESTRATOR_ROOT,
-                    "orchestrator",
+                    SkillSourceKind::Cloud,
+                    "integration-cloud",
+                    CLOUD_ROOT,
+                    "cloud",
                 ),
             }))
             .with_host_provider(Arc::new(HostSkillProvider::new())),
         |config: &Config| SkillsExtensionConfig {
             include_instructions: config.include_skill_instructions,
+            max_context_tokens: config.skill_max_context_tokens,
             bundled_skills_enabled: false,
-            orchestrator_skills_enabled: true,
+            cloud_skill_enabled: true,
             shadow_selection_enabled: false,
         },
     );
@@ -1445,7 +2120,7 @@ async fn production_turn_aliases_combined_skill_catalogs_under_shared_budget() -
         })
         .with_config(|config| {
             configure_catalog_test(config);
-            config.orchestrator_skills_enabled = true;
+            config.cloud_skill_enabled = true;
         });
     let test = builder.build_with_auto_env(&server).await?;
 
@@ -1460,7 +2135,7 @@ async fn production_turn_aliases_combined_skill_catalogs_under_shared_budget() -
         .replace('\\', "/");
     for (alias, root) in [
         ("e0", EXECUTOR_ROOT),
-        ("o0", ORCHESTRATOR_ROOT),
+        ("c0", CLOUD_ROOT),
         ("r0", host_root.as_str()),
     ] {
         assert!(
@@ -1469,8 +2144,8 @@ async fn production_turn_aliases_combined_skill_catalogs_under_shared_budget() -
         );
     }
     for (source, alias, prefix, suffix) in [
-        ("environment resource", "e0", "executor", "/SKILL.md"),
-        ("orchestrator package", "o0", "orchestrator", ""),
+        ("executor package", "e0", "executor", ""),
+        ("cloud package", "c0", "cloud", ""),
         ("file", "r0", "host", "/SKILL.md"),
     ] {
         for name in ["search", "review", "summarize"] {
@@ -1485,112 +2160,268 @@ async fn production_turn_aliases_combined_skill_catalogs_under_shared_budget() -
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial]
 async fn production_turn_scales_extension_catalog_from_resolved_model_window() -> Result<()> {
+    assert_catalog_model_switch(/*max_context_tokens*/ None).await
+}
+
+async fn assert_catalog_model_switch(max_context_tokens: Option<usize>) -> Result<()> {
+    const MODEL_A: &str = "skills-model-a";
+    const MODEL_B: &str = "skills-model-b";
+    let server = responses::start_mock_server().await;
+    let response = responses::mount_sse_sequence(
+        &server,
+        vec![
+            sse(vec![
+                ev_response_created("resp-a"),
+                responses::ev_function_call(
+                    "plan",
+                    "update_plan",
+                    &json!({
+                        "plan": [{"step": "Inspect skills", "status": "completed"}]
+                    })
+                    .to_string(),
+                ),
+                ev_completed("resp-a"),
+            ]),
+            sse(vec![ev_response_created("resp-b"), ev_completed("resp-b")]),
+        ],
+    )
+    .await;
+    let codex_home = Arc::new(TempDir::new()?);
+    // Use the normal metrics sink to verify core's model attribution.
+    let telemetry = OtelProvider::try_new(&OtelSettings {
+        http_client_factory: codex_core::test_support::default_http_client_factory(),
+        environment: "test".to_string(),
+        service_name: "skills-model-switch".to_string(),
+        service_version: env!("CARGO_PKG_VERSION").to_string(),
+        codex_home: codex_home.path().to_path_buf(),
+        exporter: OtelExporter::None,
+        trace_exporter: OtelExporter::None,
+        metrics_exporter: OtelExporter::OtlpHttp {
+            endpoint: format!("{}/metrics", server.uri()),
+            headers: Default::default(),
+            protocol: OtelHttpProtocol::Json,
+            tls: None,
+        },
+        runtime_metrics: true,
+        span_attributes: Default::default(),
+        tracestate: Default::default(),
+    })
+    .map_err(|error| anyhow::anyhow!("{error}"))?
+    .expect("metrics provider");
     let skill_count = 800;
-    let mut included_counts = Vec::new();
-    for (context_window, max_context_window, expected_budget) in
-        [(Some(10_000), None, 200), (None, Some(400_000), 8_000)]
-    {
-        let server = responses::start_mock_server().await;
-        let response = mount_sse_once(
-            &server,
-            sse(vec![ev_response_created("resp-1"), ev_completed("resp-1")]),
-        )
-        .await;
-        let source_kind = SkillSourceKind::Custom("test".to_string());
-        let catalog = SkillCatalog {
-            entries: (0..skill_count)
-                .map(|index| {
-                    let name = format!("skill-{index:03}");
-                    SkillCatalogEntry::new(
-                        SkillPackageId(format!("test/{name}")),
-                        SkillAuthority::new(source_kind.clone(), "test"),
-                        name.clone(),
-                        "A description long enough to keep the catalog under sustained budget pressure.",
-                        SkillResourceId::new(format!("{name}/SKILL.md")),
-                    )
-                    .with_display_path(format!("skill://test/{name}/SKILL.md"))
+    let catalog = SkillCatalog {
+        is_partial: false,
+        entries: (0..skill_count)
+            .map(|index| {
+                let name = format!("skill-{index:03}");
+                SkillCatalogEntry::new(
+                    SkillPackageId(format!("test/{name}")),
+                    SkillAuthority::new(SkillSourceKind::Host, "test"),
+                    name.clone(),
+                    "A description long enough to keep the catalog under sustained budget pressure.",
+                    SkillResourceId::new(format!("{name}/SKILL.md")),
+                )
+                .with_display_path(format!("skill://test/{name}/SKILL.md"))
+            })
+            .collect(),
+        warnings: Vec::new(),
+    };
+    let (started, mut discovery) = tokio::sync::mpsc::unbounded_channel();
+    let provider = Arc::new(PausedCatalogSkillProvider {
+        inner: CatalogSkillProvider { catalog },
+        first_discovery: AtomicBool::new(/*v*/ true),
+        started,
+        resume: tokio::sync::Semaphore::new(/*permits*/ 0),
+    });
+    let (event_tx, event_rx) = std::sync::mpsc::channel();
+    let mut extensions =
+        ExtensionRegistryBuilder::<Config>::with_event_sink(Arc::new(ChannelEventSink(event_tx)));
+    install_with_providers(
+        &mut extensions,
+        SkillProviders::new().with_host_provider(provider.clone()),
+        |config: &Config| SkillsExtensionConfig {
+            include_instructions: config.include_skill_instructions,
+            max_context_tokens: config.skill_max_context_tokens,
+            bundled_skills_enabled: false,
+            cloud_skill_enabled: false,
+            shadow_selection_enabled: false,
+        },
+    );
+    let mut builder = test_codex()
+        .with_home(codex_home)
+        .with_model(MODEL_A)
+        .with_extensions(Arc::new(extensions.build()))
+        .with_config(move |config| {
+            configure_catalog_test(config);
+            config
+                .features
+                .enable(Feature::StepModelSwitching)
+                .expect("model switching");
+            config.skill_max_context_tokens =
+                max_context_tokens.and_then(std::num::NonZeroUsize::new);
+            let template = bundled_models_response()
+                .expect("bundled models")
+                .models
+                .into_iter()
+                .find(|model| model.slug == "gpt-5.5")
+                .expect("gpt-5.5");
+            config.model_catalog = Some(ModelsResponse {
+                models: [
+                    (MODEL_A, Some(10_000), None, false),
+                    (MODEL_B, None, Some(400_000), true),
+                ]
+                .into_iter()
+                .map(|(slug, window, max_window, usage)| {
+                    let mut model = template.clone();
+                    model.slug = slug.to_string();
+                    model.context_window = window;
+                    model.max_context_window = max_window;
+                    // Distinguish the resolved window from the smaller usable limit.
+                    model.effective_context_window_percent = 50;
+                    model.include_skills_usage_instructions = usage;
+                    model
                 })
                 .collect(),
-            warnings: Vec::new(),
-        };
-        let (event_tx, event_rx) = std::sync::mpsc::channel();
-        let mut extensions = ExtensionRegistryBuilder::<Config>::with_event_sink(Arc::new(
-            ChannelEventSink(event_tx),
-        ));
-        install_with_providers(
-            &mut extensions,
-            SkillProviders::new().with_provider(SkillProviderSource::new(
-                source_kind,
-                "test",
-                Arc::new(StaticSkillProvider {
-                    catalog,
-                    main_prompt_contents: None,
-                }),
-            )),
-            |config: &Config| SkillsExtensionConfig {
-                include_instructions: config.include_skill_instructions,
-                bundled_skills_enabled: false,
-                orchestrator_skills_enabled: false,
-                shadow_selection_enabled: false,
-            },
-        );
-        let mut builder = test_codex()
-            .with_extensions(Arc::new(extensions.build()))
-            .with_model_info_override("gpt-5.5", move |model_info| {
-                model_info.context_window = context_window;
-                model_info.max_context_window = max_context_window;
-            })
-            .with_config(|config| {
-                config.include_skill_instructions = true;
             });
-        let test = builder.build_with_auto_env(&server).await?;
+        });
+    let test = builder.build_with_auto_env(&server).await?;
+    test.codex
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+            text: "Inspect the available skills.".to_string(),
+            text_elements: Vec::new(),
+        }]))
+        .await?;
+    let turn_id = tokio::time::timeout(Duration::from_secs(/*secs*/ 10), discovery.recv())
+        .await?
+        .expect("A catalog discovery started");
+    let (reply, outcome) = tokio::sync::oneshot::channel();
+    test.codex
+        .submit(Op::TurnSettings {
+            turn_id,
+            update: TurnSettingsUpdate {
+                model: Some(MODEL_B.to_string()),
+                ..Default::default()
+            },
+            reply,
+        })
+        .await?;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(/*secs*/ 10), outcome).await??,
+        TurnSettingsUpdateOutcome::Applied
+    );
+    provider.resume.add_permits(/*n*/ 1);
+    wait_for_event(&test.codex, |event| {
+        matches!(event, EventMsg::TurnComplete(_))
+    })
+    .await;
 
-        test.submit_turn("Inspect the available skills.").await?;
-        let request = response.single_request();
+    let requests = response.requests();
+    assert_eq!(requests.len(), 2);
+    let mut included_counts = Vec::new();
+    for (request, (model, default_budget, include_usage)) in requests
+        .iter()
+        .zip([(MODEL_A, 200, false), (MODEL_B, 8_000, true)])
+    {
+        assert_eq!(request.body_json()["model"], model);
         let developer_texts = request.message_input_texts("developer");
+        // B retains A in history and appends its own changed catalog.
         let catalog_text = developer_texts
             .iter()
+            .rev()
             .find(|text| text.contains("skill://test/"))
-            .unwrap_or_else(|| {
-                panic!(
-                    "production request should include the extension skill catalog, got {developer_texts:?}"
-                )
-            });
+            .expect("catalog in provider request");
+        assert_eq!(
+            catalog_text.contains("### How to use skills"),
+            include_usage
+        );
         let metadata_lines = catalog_text
             .lines()
             .skip_while(|line| *line != "### Available skills")
-            .skip(1)
+            .skip(/*n*/ 1)
             .take_while(|line| !line.starts_with("### "))
             .filter(|line| line.starts_with("- "))
             .collect::<Vec<_>>();
-        let metadata_cost = metadata_lines.iter().fold(0usize, |cost, line| {
-            cost.saturating_add(approx_token_count(&format!("{line}\n")))
-        });
+        let metadata_cost = metadata_lines
+            .iter()
+            .map(|line| approx_token_count(&format!("{line}\n")))
+            .sum::<usize>();
+        let budget = max_context_tokens.unwrap_or(default_budget);
+        assert!(
+            metadata_cost <= budget,
+            "catalog cost {metadata_cost} exceeds {budget}"
+        );
+        assert!(
+            metadata_cost > budget / 2,
+            "catalog incorrectly used the usable inference limit"
+        );
         let included_count = metadata_lines
             .iter()
             .filter(|line| line.starts_with("- skill-"))
             .count();
-        let warning = event_rx.try_recv()?.into_warning();
-        let omitted_count = skill_count - included_count;
-
-        assert!(catalog_text.contains("additional skills omitted"));
+        assert!(included_count > 0 && included_count < skill_count);
         assert!(!catalog_text.contains(
             "A description long enough to keep the catalog under sustained budget pressure."
         ));
-        assert!(metadata_cost <= expected_budget);
-        assert_eq!(
-            warning.message,
-            format!(
-                "Exceeded skills context budget. All skill descriptions were removed and {omitted_count} additional skills were not included in the model-visible skills list."
-            )
-        );
         included_counts.push(included_count);
     }
+    if max_context_tokens.is_some() {
+        assert_eq!(included_counts[0], included_counts[1]);
+    } else {
+        assert!(included_counts[0] < included_counts[1]);
+    }
+    let warnings = event_rx
+        .try_iter()
+        .map(|event| event.into_warning().message)
+        .collect::<Vec<_>>();
+    let mut expected_warnings = included_counts
+        .iter()
+        .map(|count| {
+            format!(
+                "Exceeded skills context budget. All skill descriptions were removed and {} additional skills were not included in the model-visible skills list.",
+                skill_count - count,
+            )
+        })
+        .collect::<Vec<_>>();
+    expected_warnings.dedup();
+    assert_eq!(warnings, expected_warnings);
 
-    assert!(included_counts[0] > 0);
-    assert!(included_counts[0] < included_counts[1]);
-
+    let snapshot = telemetry.metrics().expect("metrics client").snapshot()?;
+    let metric = snapshot
+        .scope_metrics()
+        .flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics)
+        .find(|metric| metric.name() == THREAD_SKILLS_KEPT_TOTAL_METRIC)
+        .expect("catalog metrics");
+    let AggregatedMetrics::F64(MetricData::Histogram(histogram)) = metric.data() else {
+        panic!("catalog metric should be a histogram");
+    };
+    let mut samples = histogram
+        .data_points()
+        .filter_map(|point| {
+            let attributes = point
+                .attributes()
+                .map(|attribute| (attribute.key.as_str(), attribute.value.as_str().to_string()))
+                .collect::<std::collections::BTreeMap<_, _>>();
+            (attributes.get("catalog_surface").map(String::as_str) == Some("host_world_state")
+                && matches!(
+                    attributes.get("model").map(String::as_str),
+                    Some(MODEL_A | MODEL_B)
+                ))
+            .then(|| (attributes["model"].clone(), point.count(), point.sum()))
+        })
+        .collect::<Vec<_>>();
+    samples.sort_by(|left, right| left.0.cmp(&right.0));
+    assert_eq!(
+        samples,
+        vec![
+            (MODEL_A.to_string(), 1, included_counts[0] as f64),
+            (MODEL_B.to_string(), 1, included_counts[1] as f64),
+        ]
+    );
+    telemetry
+        .shutdown_with_timeout(Duration::from_secs(/*secs*/ 5))
+        .await?;
     Ok(())
 }
 
@@ -1638,15 +2469,62 @@ async fn production_turn_shares_catalog_budget_across_host_and_executor_sections
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn production_turn_keeps_full_host_only_catalog_when_it_fits() -> Result<()> {
-    let (developer_texts, _) =
-        rendered_catalogs(&HOST_CATALOG, &[], FULL_CATALOG_CONTEXT_WINDOW).await?;
-    let host_lines = developer_texts
+#[serial_test::serial]
+async fn production_turn_uses_configured_skill_catalog_token_budget() -> Result<()> {
+    let server = responses::start_mock_server().await;
+    let response = mount_sse_once(
+        &server,
+        sse(vec![ev_response_created("resp-1"), ev_completed("resp-1")]),
+    )
+    .await;
+    let codex_home = Arc::new(TempDir::new()?);
+    std::fs::write(
+        codex_home.path().join("config.toml"),
+        "[skills]\nmax_context_tokens = 800\n",
+    )?;
+    write_host_skills(codex_home.path(), &HOST_CATALOG)?;
+    let (extensions, _event_rx) = catalog_extensions(
+        executor_catalog(&EXECUTOR_CATALOG),
+        /*include_host_provider*/ true,
+    );
+    let mut builder = test_codex()
+        .with_home(codex_home)
+        .with_extensions(extensions)
+        .with_model_info_override("gpt-5.5", |model_info| {
+            model_info.context_window = Some(SHORTENING_CONTEXT_WINDOW);
+            model_info.max_context_window = None;
+        })
+        .with_config(configure_catalog_test);
+    let test = builder.build_with_auto_env(&server).await?;
+
+    test.submit_turn("Inspect the available skills.").await?;
+    let request = response.single_request();
+    let developer_texts = request.message_input_texts("developer");
+    let host_lines = skill_lines(catalog_text(&developer_texts, "host"), "host");
+    let executor_lines = skill_lines(catalog_text(&developer_texts, "exec"), "exec");
+    let combined_lines = host_lines
         .iter()
-        .flat_map(|text| skill_lines(text, "host"))
+        .chain(executor_lines.iter())
+        .copied()
         .collect::<Vec<_>>();
 
     assert_full_descriptions(&host_lines, &HOST_CATALOG);
+    assert_full_descriptions(&executor_lines, &EXECUTOR_CATALOG);
+    assert!(metadata_cost(&combined_lines) <= 800);
+
+    assert_catalog_model_switch(Some(800)).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn production_turn_keeps_full_host_only_catalog_when_it_fits() -> Result<()> {
+    let (developer_texts, _) =
+        rendered_catalogs(&HOST_CATALOG, &[], FULL_CATALOG_CONTEXT_WINDOW).await?;
+    let host_catalog = catalog_text(&developer_texts, "host");
+    let host_lines = skill_lines(host_catalog, "host");
+
+    assert_full_descriptions(&host_lines, &HOST_CATALOG);
+    assert!(host_catalog.contains("### Skill roots"));
+    assert!(host_catalog.contains("(file: r0/host-alpha/SKILL.md)"));
 
     Ok(())
 }
@@ -1782,6 +2660,7 @@ async fn production_turn_uses_provider_host_catalog_and_core_snapshot_injection(
     let provider_description = "This skill comes from the extension host provider.";
     let provider_contents = "# Provider instructions that Core must not inject.";
     let provider_catalog = SkillCatalog {
+        is_partial: false,
         entries: vec![
             SkillCatalogEntry::new(
                 SkillPackageId(skill_resource.clone()),
@@ -1803,8 +2682,9 @@ async fn production_turn_uses_provider_host_catalog_and_core_snapshot_injection(
         })),
         |config: &Config| SkillsExtensionConfig {
             include_instructions: config.include_skill_instructions,
+            max_context_tokens: config.skill_max_context_tokens,
             bundled_skills_enabled: false,
-            orchestrator_skills_enabled: false,
+            cloud_skill_enabled: false,
             shadow_selection_enabled: false,
         },
     );
@@ -1850,6 +2730,23 @@ async fn production_turn_uses_provider_host_catalog_and_core_snapshot_injection(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn production_turn_suppresses_only_the_superseded_host_skill_prompt() -> Result<()> {
+    #[derive(Default)]
+    struct SkillInvocationRecorder(Mutex<Vec<String>>);
+
+    impl SkillInvocationContributor for SkillInvocationRecorder {
+        fn on_skill_invocation<'a>(
+            &'a self,
+            input: SkillInvocationInput<'a>,
+        ) -> ExtensionFuture<'a, ()> {
+            Box::pin(async move {
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(input.skill_resource.to_owned());
+            })
+        }
+    }
+
     let server = responses::start_mock_server().await;
     let response = mount_sse_once(
         &server,
@@ -1878,6 +2775,7 @@ async fn production_turn_suppresses_only_the_superseded_host_skill_prompt() -> R
     let provider_resource = "skill://test/first-host/SKILL.md";
     let provider_contents = "FIRST_PROVIDER_BODY";
     let catalog = SkillCatalog {
+        is_partial: false,
         entries: vec![
             SkillCatalogEntry::new(
                 SkillPackageId("test/first-host".to_string()),
@@ -1891,6 +2789,8 @@ async fn production_turn_suppresses_only_the_superseded_host_skill_prompt() -> R
         warnings: Vec::new(),
     };
     let mut extensions = ExtensionRegistryBuilder::<Config>::new();
+    let recorder = Arc::new(SkillInvocationRecorder::default());
+    extensions.skill_invocation_contributor(recorder.clone());
     install_with_providers(
         &mut extensions,
         SkillProviders::new().with_provider(SkillProviderSource::new(
@@ -1903,8 +2803,9 @@ async fn production_turn_suppresses_only_the_superseded_host_skill_prompt() -> R
         )),
         |config: &Config| SkillsExtensionConfig {
             include_instructions: config.include_skill_instructions,
+            max_context_tokens: config.skill_max_context_tokens,
             bundled_skills_enabled: false,
-            orchestrator_skills_enabled: false,
+            cloud_skill_enabled: false,
             shadow_selection_enabled: false,
         },
     );
@@ -1933,6 +2834,13 @@ async fn production_turn_suppresses_only_the_superseded_host_skill_prompt() -> R
                 "<skill>\n<name>first-host</name>\n<path>{provider_resource}</path>\n{provider_contents}\n</skill>"
             ),
         ]
+    );
+    assert_eq!(
+        *recorder
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        vec![second_skill_path.display().to_string()]
     );
 
     Ok(())
@@ -1969,22 +2877,16 @@ async fn production_turn_warns_and_omits_unreadable_host_skill() -> Result<()> {
 
     std::fs::remove_file(&missing_skill_path)?;
     test.codex
-        .submit(Op::UserInput {
-            items: vec![
-                UserInput::Skill {
-                    name: "missing-host".to_string(),
-                    path: missing_skill_path.clone(),
-                },
-                UserInput::Skill {
-                    name: "available-host".to_string(),
-                    path: available_skill_path.clone(),
-                },
-            ],
-            final_output_json_schema: None,
-            responsesapi_client_metadata: None,
-            additional_context: Default::default(),
-            thread_settings: Default::default(),
-        })
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![
+            UserInput::Skill {
+                name: "missing-host".to_string(),
+                path: missing_skill_path.clone(),
+            },
+            UserInput::Skill {
+                name: "available-host".to_string(),
+                path: available_skill_path.clone(),
+            },
+        ]))
         .await?;
 
     let mut warnings = Vec::new();
@@ -2045,7 +2947,13 @@ async fn production_turn_keeps_full_snapshot_host_skill_prompt() -> Result<()> {
     let mut builder = test_codex()
         .with_home(Arc::clone(&codex_home))
         .with_extensions(extensions)
-        .with_config(configure_catalog_test);
+        .with_config(|config| {
+            configure_catalog_test(config);
+            config
+                .features
+                .enable(Feature::SkipHostSkillDiscovery)
+                .expect("host skill provider must override the discovery opt-out");
+        });
     let test = builder.build_with_auto_env(&server).await?;
 
     test.submit_turn("Use $long-host.").await?;
@@ -2119,31 +3027,20 @@ async fn production_turn_keeps_full_executor_only_catalog_when_it_fits() -> Resu
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn production_turn_keeps_orchestrator_world_state_incremental_across_turns() -> Result<()> {
+async fn production_turn_keeps_rebalanced_catalogs_stable_after_compaction_and_resume() -> Result<()>
+{
     let server = responses::start_mock_server().await;
-    let response = responses::mount_sse_sequence(
-        &server,
-        ["resp-1", "resp-2"]
-            .into_iter()
-            .map(|response_id| {
-                sse(vec![
-                    ev_response_created(response_id),
-                    ev_completed(response_id),
-                ])
-            })
-            .collect(),
-    )
-    .await;
-    let skill_name = "orchestrator-search";
-    let skill_description = "Search available company knowledge.";
-    let skill_resource = "skill://codex_apps/orchestrator-search/SKILL.md";
+    let skill_name = "cloud-search";
+    let skill_description = "Search available company knowledge. ".repeat(40);
+    let skill_resource = "skill://codex_apps/cloud-search/SKILL.md";
     let catalog = SkillCatalog {
+        is_partial: false,
         entries: vec![
             SkillCatalogEntry::new(
-                SkillPackageId("orchestrator/orchestrator-search".to_string()),
-                SkillAuthority::new(SkillSourceKind::Orchestrator, CODEX_APPS_MCP_SERVER_NAME),
+                SkillPackageId("cloud/cloud-search".to_string()),
+                SkillAuthority::new(SkillSourceKind::Cloud, CODEX_APPS_MCP_SERVER_NAME),
                 skill_name,
-                skill_description,
+                skill_description.as_str(),
                 SkillResourceId::new(skill_resource),
             )
             .with_display_path(skill_resource),
@@ -2154,71 +3051,317 @@ async fn production_turn_keeps_orchestrator_world_state_incremental_across_turns
     install_with_providers(
         &mut extensions,
         SkillProviders::new()
-            .with_orchestrator_provider(Arc::new(CatalogSkillProvider { catalog })),
+            .with_cloud_provider(Arc::new(CatalogSkillProvider { catalog }))
+            .with_executor_provider(Arc::new(CatalogSkillProvider {
+                catalog: executor_catalog(&EXECUTOR_CATALOG),
+            })),
         |config: &Config| SkillsExtensionConfig {
             include_instructions: config.include_skill_instructions,
+            max_context_tokens: config.skill_max_context_tokens,
             bundled_skills_enabled: false,
-            orchestrator_skills_enabled: config.orchestrator_skills_enabled,
+            cloud_skill_enabled: config.cloud_skill_enabled,
             shadow_selection_enabled: false,
         },
     );
     let mut builder = test_codex()
+        .with_exec_server_url("none")
         .with_extensions(Arc::new(extensions.build()))
+        .with_model_info_override("gpt-5.5", |model_info| {
+            model_info.context_window = Some(12_000);
+            model_info.max_context_window = None;
+        })
         .with_config(|config| {
             configure_catalog_test(config);
-            config.orchestrator_skills_enabled = true;
+            config.cloud_skill_enabled = true;
+            config.model_provider.name = "Skills compaction test".to_string();
+            config.model_post_turn_compact_threshold_percent = 50;
+            config
+                .features
+                .enable(Feature::DeferredExecutor)
+                .expect("enable deferred executor");
+            config
+                .features
+                .disable(Feature::ExecutorCapabilityDiscovery)
+                .expect("disable executor capability discovery");
         });
-    let test = builder.build_with_auto_env(&server).await?;
-    let orchestrator_thread = test
+    // The executor below runs in this process, so use host-local workspace paths.
+    let test = builder.build(&server).await?;
+    // Use a real remote transport: cloud skills are disabled for local attachments.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let executor_address = listener.local_addr()?;
+    let executor_url = format!("ws://{executor_address}");
+    drop(listener);
+    let runtime_paths = codex_exec_server::ExecServerRuntimeOptions::new(
+        std::env::current_exe()?,
+        /*codex_linux_sandbox_exe*/ None,
+    )?;
+    let http_client_factory = test.config.http_client_factory();
+    let server_url = executor_url.clone();
+    let executor = tokio::spawn(async move {
+        codex_exec_server::run_main(&server_url, runtime_paths, http_client_factory).await
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while tokio::net::TcpStream::connect(executor_address)
+            .await
+            .is_err()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    test.thread_manager
+        .environment_manager()
+        .upsert_environment(
+            "skills-executor".to_string(),
+            executor_url,
+            /*connect_timeout*/ None,
+        )?;
+    let pending_selection = TurnEnvironmentSelection {
+        selected_capability_roots: Default::default(),
+        environment_id: "skills-executor".to_string(),
+        cwd: PathUri::from_abs_path(&test.config.cwd),
+        workspace_roots: vec![PathUri::from_abs_path(&test.config.cwd)],
+        config: EnvironmentConfigState::Pending,
+    };
+    let mut thread_extension_init = ExtensionDataInit::default();
+    thread_extension_init.insert(WaitForEnvironmentToolConfig {
+        tool_description: "Wait for the selected environment.".to_string(),
+        environment_id_description: "Selected environment ID.".to_string(),
+    });
+    let cloud_thread = test
         .thread_manager
         .start_thread(StartThreadOptions {
-            environments: Some(Vec::new()),
+            environments: Some(vec![pending_selection.clone().into_request()]),
+            thread_extension_init: thread_extension_init.clone(),
             ..StartThreadOptions::new(test.config.clone())
         })
         .await?;
+    let response = responses::mount_sse_sequence(
+        &server,
+        vec![
+            sse(vec![
+                ev_response_created("resp-1"),
+                responses::ev_function_call(
+                    "wait-for-skills",
+                    "wait_for_environment",
+                    &json!({ "environment_id": pending_selection.environment_id }).to_string(),
+                ),
+                ev_completed("resp-1"),
+            ]),
+            sse(vec![ev_response_created("resp-2"), ev_completed("resp-2")]),
+            // Cross the post-turn threshold only after the allocation has stabilized.
+            sse(vec![
+                ev_response_created("resp-3"),
+                responses::ev_completed_with_tokens("resp-3", /*total_tokens*/ 7_000),
+            ]),
+            sse(vec![
+                ev_response_created("compact"),
+                responses::ev_assistant_message("summary", "The available skills were inspected."),
+                ev_completed("compact"),
+            ]),
+            sse(vec![
+                ev_response_created("resp-4"),
+                responses::ev_function_call(
+                    "wait-for-resumed-skills",
+                    "wait_for_environment",
+                    &json!({ "environment_id": pending_selection.environment_id }).to_string(),
+                ),
+                ev_completed("resp-4"),
+            ]),
+            sse(vec![ev_response_created("resp-5"), ev_completed("resp-5")]),
+        ],
+    )
+    .await;
 
-    for prompt in [
+    let mut ready_config = environment_config_for_selection(&test.config, &pending_selection);
+    // This fixture supplies its own skill catalogs; do not inherit the executor host's MCP servers.
+    ready_config.mcp_policy = Some(EnvironmentMcpPolicy {
+        servers: Some(Default::default()),
+        ..Default::default()
+    });
+    ready_config.selected_capability_roots = vec![SelectedCapabilityRoot {
+        id: "skills".to_string(),
+        location: CapabilityRootLocation::Environment {
+            environment_id: pending_selection.environment_id.clone(),
+            path: pending_selection.cwd.clone(),
+        },
+    }];
+    for (turn_index, prompt) in [
         "Inspect the available skills.",
         "Inspect the available skills again.",
-    ] {
-        orchestrator_thread
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        cloud_thread
             .thread
-            .submit(Op::UserInput {
-                items: vec![UserInput::Text {
-                    text: prompt.to_string(),
-                    text_elements: Vec::new(),
-                }],
-                final_output_json_schema: None,
-                responsesapi_client_metadata: None,
-                additional_context: Default::default(),
-                thread_settings: Default::default(),
+            .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+                text: prompt.to_string(),
+                text_elements: Vec::new(),
+            }]))
+            .await?;
+        if turn_index == 0 {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while response.requests().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
             })
             .await?;
-        core_test_support::wait_for_event(&orchestrator_thread.thread, |event| {
+            assert!(
+                cloud_thread
+                    .thread
+                    .inspect_selected_capability_roots()
+                    .ready_roots
+                    .is_empty()
+            );
+            cloud_thread
+                .thread
+                .environment_ready(&pending_selection, ready_config.clone())
+                .await?;
+        }
+        core_test_support::wait_for_event(&cloud_thread.thread, |event| {
             matches!(event, EventMsg::TurnComplete(_))
         })
         .await;
     }
 
+    cloud_thread.thread.shutdown_and_wait().await?;
+    let history = test
+        .thread_store
+        .load_latest_model_context(LoadThreadHistoryParams {
+            thread_id: cloud_thread.session_configured.thread_id,
+            include_archived: true,
+        })
+        .await?;
+    let checkpoint = history
+        .items
+        .iter()
+        .rev()
+        .find_map(|item| match item {
+            RolloutItem::WorldState(checkpoint) => Some(checkpoint),
+            _ => None,
+        })
+        .expect("compaction retains an allocation checkpoint");
+    assert!(checkpoint.full);
+    assert!(checkpoint.state["cloud_skills"]["allocation"].is_object());
+    let resumed = test
+        .thread_manager
+        .start_thread(StartThreadOptions {
+            initial_history: InitialHistory::Resumed(ResumedHistory {
+                history_revision: history.revision,
+                conversation_id: history.thread_id,
+                history: Arc::new(history.items),
+                rollout_path: cloud_thread.session_configured.rollout_path.clone(),
+            }),
+            environments: Some(vec![pending_selection.clone().into_request()]),
+            thread_extension_init,
+            ..StartThreadOptions::new(test.config.clone())
+        })
+        .await?;
+    resumed
+        .thread
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+            text: "Inspect the skills after resuming.".to_string(),
+            text_elements: Vec::new(),
+        }]))
+        .await?;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while response.requests().len() < 5 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    assert!(
+        resumed
+            .thread
+            .inspect_selected_capability_roots()
+            .ready_roots
+            .is_empty()
+    );
+    resumed
+        .thread
+        .environment_ready(&pending_selection, ready_config)
+        .await?;
+    wait_for_event(&resumed.thread, |event| {
+        matches!(event, EventMsg::TurnComplete(_))
+    })
+    .await;
+    resumed.thread.shutdown_and_wait().await?;
+    executor.abort();
     let requests = response.requests();
-    assert_eq!(requests.len(), 2);
-    let expected_line = format!(
-        "- {skill_name}: {skill_description} (orchestrator package: orchestrator/orchestrator-search)"
+    assert_eq!(requests.len(), 6);
+    let first_developer_text = requests[0].message_input_texts("developer").join("\n");
+    let expected_line = first_developer_text
+        .lines()
+        .find(|line| line.starts_with("- cloud-search:"))
+        .unwrap_or_else(|| {
+            panic!("pending request should advertise cloud skill: {first_developer_text}")
+        });
+    let ready_developer_text = requests[1].message_input_texts("developer").join("\n");
+    let ready_line = ready_developer_text
+        .lines()
+        .rfind(|line| line.starts_with("- cloud-search:"))
+        .expect("ready cloud catalog");
+    let ready_executor_lines = ready_developer_text
+        .lines()
+        .filter(|line| line.starts_with("- exec-"))
+        .collect::<Vec<_>>();
+    assert_ne!(expected_line, ready_line);
+    assert!(
+        EXECUTOR_CATALOG
+            .iter()
+            .all(|(name, _)| ready_developer_text.contains(&format!("- {name}:")))
     );
     for (index, request) in requests.iter().enumerate() {
         let developer_texts = request.message_input_texts("developer");
-        let occurrences = developer_texts
+        let cloud_lines = developer_texts
             .iter()
-            .map(|text| text.matches(&expected_line).count())
-            .sum::<usize>();
+            .flat_map(|text| text.lines())
+            .filter(|line| line.starts_with("- cloud-search:"))
+            .collect::<Vec<_>>();
         assert_eq!(
-            occurrences, 1,
-            "request {index} should contain the orchestrator catalog exactly once: {developer_texts:?}"
+            cloud_lines,
+            match index {
+                0 => vec![expected_line],
+                1..=3 => vec![expected_line, ready_line],
+                _ => vec![ready_line],
+            },
+            "request {index} should only append cloud text when rebalancing prevents omissions",
         );
-        assert!(developer_texts.iter().any(|text| {
-            text.contains("Read an orchestrator package directly with `skills.read")
-        }));
+        assert_eq!(
+            developer_texts
+                .iter()
+                .flat_map(|text| text.lines())
+                .filter(|line| line.starts_with("- exec-"))
+                .collect::<Vec<_>>(),
+            if index == 0 {
+                Vec::new()
+            } else {
+                ready_executor_lines.clone()
+            },
+        );
+        assert!(
+            developer_texts
+                .iter()
+                .any(|text| text.contains("Read a skill package directly with `skills.read"))
+        );
     }
+
+    insta::assert_snapshot!(
+        // The in-process executor uses the host OS. Windows guidance appears when it is ready.
+        if cfg!(windows) {
+            "cloud_skills_across_executor_readiness_windows"
+        } else {
+            "cloud_skills_across_executor_readiness"
+        },
+        context_snapshot::format_request_history_snapshot(
+            "Cloud skills rebalance once to retain every executor skill. Post-turn compaction installs both catalogs and their allocation before resume; the saved catalogs remain visible while the executor reconnects.",
+            &requests,
+            &ContextSnapshotOptions::default()
+                .rewrite_known_segments()
+                .include_request_settings(),
+        )
+    );
 
     Ok(())
 }
@@ -2366,7 +3509,10 @@ async fn production_turn_omits_host_skills_before_executor_skills_under_extreme_
     let host_lines = skill_lines(catalog_text(&developer_texts, "host"), "host");
     let executor_lines = skill_lines(catalog_text(&developer_texts, "exec"), "exec");
 
-    assert_eq!(skill_names(&host_lines), vec!["host-beta"]);
+    assert_eq!(
+        skill_names(&host_lines),
+        vec!["host-alpha", "host-beta", "host-delta"]
+    );
     assert_eq!(
         skill_names(&executor_lines),
         EXECUTOR_CATALOG
@@ -2375,7 +3521,7 @@ async fn production_turn_omits_host_skills_before_executor_skills_under_extreme_
             .collect::<Vec<_>>()
     );
     assert!(warning_messages.contains(
-        &"Exceeded skills context budget. All skill descriptions were removed and 3 additional skills were not included in the model-visible skills list."
+        &"Exceeded skills context budget. All skill descriptions were removed and 1 additional skill was not included in the model-visible skills list."
             .to_string()
     ));
 
@@ -2393,6 +3539,7 @@ async fn production_turn_fairly_shortens_extension_catalog_descriptions() -> Res
     let source_kind = SkillSourceKind::Custom("test".to_string());
     let description = "x".repeat(1_025);
     let catalog = SkillCatalog {
+        is_partial: false,
         entries: (0..10)
             .map(|index| {
                 let name = format!("skill-{index:02}");
@@ -2408,9 +3555,7 @@ async fn production_turn_fairly_shortens_extension_catalog_descriptions() -> Res
             .collect(),
         warnings: Vec::new(),
     };
-    let (event_tx, event_rx) = std::sync::mpsc::channel();
-    let mut extensions =
-        ExtensionRegistryBuilder::<Config>::with_event_sink(Arc::new(ChannelEventSink(event_tx)));
+    let mut extensions = ExtensionRegistryBuilder::<Config>::new();
     install_with_providers(
         &mut extensions,
         SkillProviders::new().with_provider(SkillProviderSource::new(
@@ -2423,8 +3568,9 @@ async fn production_turn_fairly_shortens_extension_catalog_descriptions() -> Res
         )),
         |config: &Config| SkillsExtensionConfig {
             include_instructions: config.include_skill_instructions,
+            max_context_tokens: config.skill_max_context_tokens,
             bundled_skills_enabled: false,
-            orchestrator_skills_enabled: false,
+            cloud_skill_enabled: false,
             shadow_selection_enabled: false,
         },
     );
@@ -2465,11 +3611,6 @@ async fn production_turn_fairly_shortens_extension_catalog_descriptions() -> Res
             .all(|length| *length > 0 && *length < 1_024)
     );
     assert!(!catalog_text.contains("additional skills omitted"));
-    let warning = event_rx.try_recv()?.into_warning();
-    assert_eq!(
-        warning.message,
-        "Skill descriptions were shortened to fit the skills context budget. Codex can still see every skill, but some descriptions are shorter. Disable unused skills or plugins to leave more room for the rest."
-    );
 
     Ok(())
 }

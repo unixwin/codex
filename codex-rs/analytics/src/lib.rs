@@ -4,15 +4,18 @@ mod analytics_capture;
 mod client;
 mod events;
 mod facts;
+mod guardian_v2;
+mod product_attribution;
 mod reducer;
+mod thread_hint;
 
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
-pub use accepted_lines::accepted_line_fingerprints_from_unified_diff;
 pub use accepted_lines::fingerprint_hash;
 pub use client::AnalyticsEventsClient;
 pub use events::AppServerRpcTransport;
+pub use events::GuardianAdditionalPermissions;
 pub use events::GuardianApprovalRequestSource;
 pub use events::GuardianReviewAnalyticsResult;
 pub use events::GuardianReviewDecision;
@@ -23,7 +26,6 @@ pub use events::GuardianReviewSessionKind;
 pub use events::GuardianReviewTerminalStatus;
 pub use events::GuardianReviewTrackContext;
 pub use events::GuardianReviewedAction;
-pub use facts::AcceptedLineFingerprint;
 pub use facts::AnalyticsJsonRpcError;
 pub use facts::AppInvocation;
 pub use facts::ArtifactOperation;
@@ -40,6 +42,9 @@ pub use facts::CompactionReason;
 pub use facts::CompactionStatus;
 pub use facts::CompactionStrategy;
 pub use facts::CompactionTrigger;
+pub use facts::ControlToolCallFact;
+pub use facts::ControlToolCallStatus;
+pub use facts::ElicitationType;
 pub use facts::ExternalAgentConfigImportCompletedInput;
 pub use facts::ExternalAgentConfigImportFailureInput;
 pub use facts::GoalEventKind;
@@ -49,15 +54,19 @@ pub use facts::ImagePreparationFact;
 pub use facts::ImagePreparationMetadata;
 pub use facts::InputError;
 pub use facts::InvocationType;
+pub use facts::McpToolCallElicitation;
 pub use facts::PluginInstallRequestSource;
 pub use facts::PluginInstallRequested;
 pub use facts::PluginInstallRequestedPlugin;
 pub use facts::PluginInstallSource;
+pub use facts::PluginMeasurementRow;
+pub use facts::PluginMeasurementsInput;
 pub use facts::SkillInvocation;
 pub use facts::SkillInvocationLocation;
 pub use facts::SubAgentThreadStartedInput;
 pub use facts::ThreadInitializationMode;
 pub use facts::TrackEventsContext;
+pub use facts::TurnAnalyticsMetadata;
 pub use facts::TurnCodexErrorFact;
 pub use facts::TurnProfile;
 pub use facts::TurnProfileFact;
@@ -68,9 +77,14 @@ pub use facts::TurnSteerRequestError;
 pub use facts::TurnSteerResult;
 pub use facts::TurnTokenUsageFact;
 pub use facts::build_track_events_context;
+pub use guardian_v2::GuardianV2Event;
+pub use guardian_v2::GuardianV2EventKind;
+pub use product_attribution::ThreadProductUpdate;
+pub use thread_hint::ThreadHintStatus;
+pub use thread_hint::ThreadHintStatusEvent;
 
 #[cfg(test)]
-mod analytics_client_tests;
+mod tests;
 
 pub fn now_unix_seconds() -> u64 {
     SystemTime::now()

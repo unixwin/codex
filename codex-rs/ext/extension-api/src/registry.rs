@@ -1,13 +1,12 @@
 use std::sync::Arc;
 
-use codex_protocol::protocol::ReviewDecision;
-
 use crate::ApprovalReviewContributor;
 use crate::ConfigContributor;
 use crate::ContextContributor;
-use crate::ExtensionData;
 use crate::ExtensionEventSink;
 use crate::McpServerContributor;
+use crate::MessageLifecycleContributor;
+use crate::ModelRequestContributor;
 use crate::NoopExtensionEventSink;
 use crate::SkillInvocationContributor;
 use crate::ThreadLifecycleContributor;
@@ -17,6 +16,7 @@ use crate::ToolLifecycleContributor;
 use crate::TurnInputContributor;
 use crate::TurnItemContributor;
 use crate::TurnLifecycleContributor;
+use crate::TurnStartAdmission;
 
 /// Mutable registry used while hosts register typed runtime contributions.
 pub struct ExtensionRegistryBuilder<C: Sync> {
@@ -28,6 +28,7 @@ impl<C: Sync> Default for ExtensionRegistryBuilder<C> {
         Self {
             registry: ExtensionRegistry {
                 event_sink: Arc::new(NoopExtensionEventSink),
+                turn_start_admission: None,
                 thread_lifecycle_contributors: Vec::new(),
                 turn_lifecycle_contributors: Vec::new(),
                 config_contributors: Vec::new(),
@@ -39,6 +40,8 @@ impl<C: Sync> Default for ExtensionRegistryBuilder<C> {
                 turn_input_contributors: Vec::new(),
                 tool_contributors: Vec::new(),
                 tool_lifecycle_contributors: Vec::new(),
+                model_request_contributors: Vec::new(),
+                message_observers: Vec::new(),
                 turn_item_contributors: Vec::new(),
             },
         }
@@ -61,6 +64,11 @@ impl<C: Sync> ExtensionRegistryBuilder<C> {
     /// Returns the host event sink to pass into extension constructors.
     pub fn event_sink(&self) -> Arc<dyn ExtensionEventSink> {
         Arc::clone(&self.registry.event_sink)
+    }
+
+    /// Installs the host gate for turn-input submissions that start a new turn.
+    pub fn turn_start_admission(&mut self, admission: Arc<dyn TurnStartAdmission>) {
+        self.registry.turn_start_admission = Some(admission);
     }
 
     /// Registers one approval-review contributor.
@@ -118,6 +126,11 @@ impl<C: Sync> ExtensionRegistryBuilder<C> {
         self.registry.turn_input_contributors.push(contributor);
     }
 
+    /// Registers a contributor for request-scoped response interception.
+    pub fn model_request_contributor(&mut self, contributor: Arc<dyn ModelRequestContributor>) {
+        self.registry.model_request_contributors.push(contributor);
+    }
+
     /// Registers one native tool contributor.
     pub fn tool_contributor(&mut self, contributor: Arc<dyn ToolContributor>) {
         self.registry.tool_contributors.push(contributor);
@@ -133,6 +146,11 @@ impl<C: Sync> ExtensionRegistryBuilder<C> {
         self.registry.turn_item_contributors.push(contributor);
     }
 
+    /// Registers a synchronous direct-message observer.
+    pub fn message_lifecycle_contributor(&mut self, hook: Arc<dyn MessageLifecycleContributor>) {
+        self.registry.message_observers.push(hook);
+    }
+
     /// Finishes construction and returns the immutable registry.
     pub fn build(self) -> ExtensionRegistry<C> {
         self.registry
@@ -142,6 +160,7 @@ impl<C: Sync> ExtensionRegistryBuilder<C> {
 /// Immutable typed registry produced after extensions are installed.
 pub struct ExtensionRegistry<C: Sync> {
     event_sink: Arc<dyn ExtensionEventSink>,
+    turn_start_admission: Option<Arc<dyn TurnStartAdmission>>,
     thread_lifecycle_contributors: Vec<Arc<dyn ThreadLifecycleContributor<C>>>,
     turn_lifecycle_contributors: Vec<Arc<dyn TurnLifecycleContributor>>,
     config_contributors: Vec<Arc<dyn ConfigContributor<C>>>,
@@ -152,11 +171,46 @@ pub struct ExtensionRegistry<C: Sync> {
     turn_input_contributors: Vec<Arc<dyn TurnInputContributor>>,
     tool_contributors: Vec<Arc<dyn ToolContributor>>,
     tool_lifecycle_contributors: Vec<Arc<dyn ToolLifecycleContributor>>,
+    model_request_contributors: Vec<Arc<dyn ModelRequestContributor>>,
+    message_observers: Vec<Arc<dyn MessageLifecycleContributor>>,
     turn_item_contributors: Vec<Arc<dyn TurnItemContributor>>,
     approval_review_contributors: Vec<Arc<dyn ApprovalReviewContributor>>,
 }
 
 impl<C: Sync> ExtensionRegistry<C> {
+    /// Copies the registered contributors into a builder for host-specific additions.
+    pub fn to_builder(&self) -> ExtensionRegistryBuilder<C> {
+        ExtensionRegistryBuilder {
+            registry: Self {
+                event_sink: self.event_sink.clone(),
+                turn_start_admission: self.turn_start_admission.clone(),
+                thread_lifecycle_contributors: self.thread_lifecycle_contributors.clone(),
+                turn_lifecycle_contributors: self.turn_lifecycle_contributors.clone(),
+                config_contributors: self.config_contributors.clone(),
+                token_usage_contributors: self.token_usage_contributors.clone(),
+                skill_invocation_contributors: self.skill_invocation_contributors.clone(),
+                context_contributors: self.context_contributors.clone(),
+                mcp_server_contributors: self.mcp_server_contributors.clone(),
+                turn_input_contributors: self.turn_input_contributors.clone(),
+                tool_contributors: self.tool_contributors.clone(),
+                tool_lifecycle_contributors: self.tool_lifecycle_contributors.clone(),
+                model_request_contributors: self.model_request_contributors.clone(),
+                message_observers: self.message_observers.clone(),
+                turn_item_contributors: self.turn_item_contributors.clone(),
+                approval_review_contributors: self.approval_review_contributors.clone(),
+            },
+        }
+    }
+
+    /// Acquires the host's turn-start permit, or an empty permit for ungated hosts.
+    /// A missing permit rejects the start before Core consumes pending input.
+    pub fn admit_turn_start(&self) -> Option<Box<dyn Send>> {
+        match &self.turn_start_admission {
+            Some(admission) => admission.admit_turn_start(),
+            None => Some(Box::new(())),
+        }
+    }
+
     /// Returns the host event sink retained by this registry.
     pub fn event_sink(&self) -> Arc<dyn ExtensionEventSink> {
         Arc::clone(&self.event_sink)
@@ -187,23 +241,27 @@ impl<C: Sync> ExtensionRegistry<C> {
         &self.skill_invocation_contributors
     }
 
-    /// Claims the first rendered approval-review prompt accepted by an
-    /// installed contributor.
-    pub async fn approval_review(
+    /// Whether any installed skill contributor needs a snapshot of host-owned skills.
+    ///
+    /// Registries without skill contributors retain legacy host discovery behavior.
+    pub fn requires_host_skill_discovery(&self) -> bool {
+        self.skill_invocation_contributors.is_empty()
+            || self
+                .skill_invocation_contributors
+                .iter()
+                .any(|contributor| contributor.requires_host_skill_discovery())
+    }
+
+    /// Returns the first claimed decision in registration order.
+    pub async fn decide_approval(
         &self,
-        session_store: &ExtensionData,
-        thread_store: &ExtensionData,
-        prompt: &str,
-    ) -> Option<ReviewDecision> {
+        input: &crate::ApprovalDecisionInput<'_>,
+    ) -> Option<crate::ApprovalDecision> {
         for contributor in &self.approval_review_contributors {
-            if let Some(decision) = contributor
-                .contribute(session_store, thread_store, prompt)
-                .await
-            {
+            if let Some(decision) = contributor.decide(input).await {
                 return Some(decision);
             }
         }
-
         None
     }
 
@@ -225,6 +283,16 @@ impl<C: Sync> ExtensionRegistry<C> {
     /// Returns the registered native tool contributors.
     pub fn tool_contributors(&self) -> &[Arc<dyn ToolContributor>] {
         &self.tool_contributors
+    }
+
+    /// Returns direct-message observers in registration order.
+    pub fn message_lifecycle_contributors(&self) -> &[Arc<dyn MessageLifecycleContributor>] {
+        &self.message_observers
+    }
+
+    /// Returns response interceptor contributors in registration order.
+    pub fn model_request_contributors(&self) -> &[Arc<dyn ModelRequestContributor>] {
+        &self.model_request_contributors
     }
 
     /// Returns the registered tool-lifecycle contributors.

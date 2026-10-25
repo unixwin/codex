@@ -16,10 +16,13 @@ use crate::session::step_context::StepContext;
 use codex_api::HostedFileUploadContext;
 use codex_api::OPENAI_FILE_UPLOAD_LIMIT_BYTES;
 use codex_api::upload_openai_file;
-use codex_http_client::RouteAwareClientPool;
+use codex_exec_server::GetMetadataOptions;
 use codex_login::CodexAuth;
+use codex_protocol::permissions::FileSystemAccessMode;
+use codex_sandboxing::policy_transforms::effective_file_system_sandbox_policy;
 use serde_json::Value as JsonValue;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 struct FileArgumentLocation<'a> {
     field_name: &'a str,
@@ -51,8 +54,8 @@ pub(crate) async fn rewrite_mcp_tool_arguments_for_openai_files(
             continue;
         };
         let Some(uploaded_value) = rewrite_argument_value_for_openai_files(
+            sess,
             step_context,
-            &sess.services.openai_file_upload_client_pool,
             auth.as_ref(),
             field_name,
             optional_fields,
@@ -74,8 +77,8 @@ pub(crate) async fn rewrite_mcp_tool_arguments_for_openai_files(
 }
 
 async fn rewrite_argument_value_for_openai_files(
+    sess: &Session,
     step_context: &StepContext,
-    client_pool: &RouteAwareClientPool,
     auth: Option<&CodexAuth>,
     field_name: &str,
     optional_fields: &[String],
@@ -85,8 +88,8 @@ async fn rewrite_argument_value_for_openai_files(
     match value {
         JsonValue::String(file_path) => {
             let rewritten = build_uploaded_argument_value(
+                sess,
                 step_context,
-                client_pool,
                 auth,
                 FileArgumentLocation {
                     field_name,
@@ -106,8 +109,8 @@ async fn rewrite_argument_value_for_openai_files(
                     return Ok(None);
                 };
                 let rewritten = build_uploaded_argument_value(
+                    sess,
                     step_context,
-                    client_pool,
                     auth,
                     FileArgumentLocation {
                         field_name,
@@ -127,8 +130,8 @@ async fn rewrite_argument_value_for_openai_files(
 }
 
 async fn build_uploaded_argument_value(
+    sess: &Session,
     step_context: &StepContext,
-    client_pool: &RouteAwareClientPool,
     auth: Option<&CodexAuth>,
     argument: FileArgumentLocation<'_>,
     optional_fields: &[String],
@@ -158,9 +161,36 @@ async fn build_uploaded_argument_value(
         .cwd()
         .join(file_path)
         .map_err(|error| contextualize_error(error.to_string()))?;
+    let additional_permissions =
+        turn_context.granted_permissions(&turn_environment.selection.environment_id);
+    let file_system_policy = effective_file_system_sandbox_policy(
+        &turn_environment
+            .permission_profile()
+            .file_system_sandbox_policy(),
+        additional_permissions.as_ref(),
+    );
+    let requires_sandbox = !file_system_policy.has_full_disk_read_access()
+        || file_system_policy
+            .entries
+            .iter()
+            .any(|entry| entry.access == FileSystemAccessMode::Deny);
+    let sandbox =
+        requires_sandbox.then(|| turn_environment.sandbox_context(additional_permissions));
+    if sandbox.is_some() {
+        let environment_info = turn_environment
+            .environment
+            .info()
+            .await
+            .map_err(|error| contextualize_error(error.to_string()))?;
+        if !environment_info.capabilities.sandboxed_file_streaming {
+            return Err(contextualize_error(
+                "selected executor does not support sandboxed file streaming".to_string(),
+            ));
+        }
+    }
     let fs = turn_environment.environment.get_filesystem();
     let metadata = fs
-        .get_metadata(&path_uri, /*sandbox*/ None)
+        .get_metadata(&path_uri, GetMetadataOptions::default(), sandbox.as_ref())
         .await
         .map_err(|error| contextualize_error(error.to_string()))?;
     if !metadata.is_file {
@@ -177,10 +207,12 @@ async fn build_uploaded_argument_value(
             OPENAI_FILE_UPLOAD_LIMIT_BYTES,
         )));
     }
-    let contents = fs
-        .read_file_stream(&path_uri, /*sandbox*/ None)
-        .await
-        .map_err(|error| contextualize_error(error.to_string()))?;
+    // Keep the initial read permission check before allocating a remote file record.
+    let mut first_contents = Some(
+        fs.read_file_stream(&path_uri, sandbox.as_ref())
+            .await
+            .map_err(|error| contextualize_error(error.to_string()))?,
+    );
     let file_name = path_uri
         .basename()
         .or_else(|| {
@@ -192,14 +224,26 @@ async fn build_uploaded_argument_value(
             })
         })
         .unwrap_or_else(|| "file".to_string());
+    let open_contents = move || {
+        let first_contents = first_contents.take();
+        let fs = Arc::clone(&fs);
+        let path_uri = path_uri.clone();
+        let sandbox = sandbox.clone();
+        async move {
+            match first_contents {
+                Some(contents) => Ok(contents),
+                None => fs.read_file_stream(&path_uri, sandbox.as_ref()).await,
+            }
+        }
+    };
     let upload_auth = codex_model_provider::auth_provider_from_auth(auth);
     let uploaded = upload_openai_file(
         turn_context.config.chatgpt_base_url.trim_end_matches('/'),
         upload_auth.as_ref(),
-        client_pool,
+        &sess.services.openai_file_upload_client_pool,
         file_name,
         metadata.size,
-        contents,
+        open_contents,
         hosted_upload,
     )
     .await
@@ -235,7 +279,6 @@ mod tests {
     use crate::environment_selection::TurnEnvironmentState;
     use crate::session::tests::make_session_and_context;
     use crate::session::turn_context::TurnContext;
-    use crate::session::turn_context::TurnEnvironment;
     use codex_utils_absolute_path::AbsolutePathBuf;
     use codex_utils_path_uri::PathUri;
     use pretty_assertions::assert_eq;
@@ -245,18 +288,14 @@ mod tests {
 
     fn set_primary_environment_cwd(turn_context: &mut TurnContext, cwd: &Path) {
         let cwd = AbsolutePathBuf::try_from(cwd).expect("absolute path");
-        let TurnEnvironmentState::Ready(primary) = &mut turn_context.environments.environments[0]
+        let TurnEnvironmentState::Ready(primary) =
+            &mut turn_context.initial_environments.environments[0]
         else {
             panic!("expected ready primary environment");
         };
-        *primary = TurnEnvironment::new(
-            primary.environment_id.clone(),
-            Arc::clone(&primary.environment),
-            PathUri::from_abs_path(&cwd),
-            Vec::new(),
-            primary.shell.clone(),
-            primary.config.clone(),
-        );
+        primary.selection.cwd = PathUri::from_abs_path(&cwd);
+        primary.selection.workspace_roots.clear();
+        primary.config_mut().workspace_roots.clear();
     }
 
     #[tokio::test]
@@ -334,30 +373,34 @@ mod tests {
             .expect("write local file");
         set_primary_environment_cwd(&mut turn_context, dir.path());
         let environment = turn_context
-            .environments
+            .initial_environments
             .primary()
             .expect("ready primary environment");
         let selection = environment.selection();
-        let environment_config = environment.config.clone();
+        let environment_config = environment.config().clone();
+        let local_windows_sandbox_type = environment_config.windows_sandbox_type;
         let environments = crate::environment_selection::ThreadEnvironments::new(
             session.services.turn_environments.environment_manager(),
             crate::shell::default_user_shell(),
-            environment_config.clone(),
+            crate::session::ThreadEnvironmentDefaults::new(
+                environment_config,
+                local_windows_sandbox_type,
+            ),
             crate::shell_snapshot::ShellSnapshot::disabled(),
             Default::default(),
             /*non_blocking_snapshots*/ true,
         );
-        environments.update_selections(std::slice::from_ref(&selection), &environment_config);
-        turn_context.environments = environments.snapshot().await;
+        environments.update_selections(std::slice::from_ref(&selection));
+        turn_context.initial_environments = environments.snapshot().await;
         turn_context
-            .environments
+            .initial_environments
             .starting()
             .next()
             .expect("environment should initially be starting")
             .wait_until_ready()
             .await
             .expect("environment should become ready");
-        let step_environments = turn_context.environments.refresh_readiness();
+        let step_environments = turn_context.initial_environments.refresh_readiness();
 
         let mut config = (*turn_context.config).clone();
         config.chatgpt_base_url = format!("{}/backend-api", server.uri());
@@ -368,8 +411,8 @@ mod tests {
             .environments = step_environments;
 
         let rewritten = build_uploaded_argument_value(
+            &session,
             &step_context,
-            &session.services.openai_file_upload_client_pool,
             Some(&auth),
             FileArgumentLocation {
                 field_name: "file",
@@ -406,8 +449,8 @@ mod tests {
         let step_context = StepContext::for_test(Arc::new(turn_context));
 
         let error = build_uploaded_argument_value(
+            &session,
             &step_context,
-            &session.services.openai_file_upload_client_pool,
             Some(&auth),
             FileArgumentLocation {
                 field_name: "file",
@@ -483,8 +526,8 @@ mod tests {
         turn_context.config = Arc::new(config);
         let step_context = StepContext::for_test(Arc::new(turn_context));
         let rewritten = rewrite_argument_value_for_openai_files(
+            &session,
             &step_context,
-            &session.services.openai_file_upload_client_pool,
             Some(&auth),
             "file",
             &[],
@@ -597,8 +640,8 @@ mod tests {
         turn_context.config = Arc::new(config);
         let step_context = StepContext::for_test(Arc::new(turn_context));
         let rewritten = rewrite_argument_value_for_openai_files(
+            &session,
             &step_context,
-            &session.services.openai_file_upload_client_pool,
             Some(&auth),
             "files",
             &[],

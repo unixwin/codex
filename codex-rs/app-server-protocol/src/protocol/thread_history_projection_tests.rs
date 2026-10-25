@@ -10,11 +10,13 @@ use codex_protocol::protocol::TurnAbortReason;
 use codex_protocol::protocol::TurnAbortedEvent;
 use codex_protocol::protocol::TurnCompleteEvent;
 use codex_protocol::protocol::TurnStartedEvent;
+use codex_protocol::security_risk::SecurityRiskScore;
 use codex_protocol::user_input::UserInput;
 use codex_rollout::CompactedItem;
 use codex_rollout::RolloutItem;
 use codex_rollout::RolloutLine;
 use pretty_assertions::assert_eq;
+use std::collections::BTreeMap;
 
 use super::*;
 use crate::protocol::v2::ThreadItem;
@@ -24,7 +26,9 @@ use crate::protocol::v2::TurnError;
 fn projects_turn_lifecycle_without_prior_builder_state() {
     let started = project(RolloutItem::EventMsg(EventMsg::TurnStarted(
         TurnStartedEvent {
+            turn_attribution: None,
             turn_id: "turn-1".to_string(),
+            root_turn_id: Some("root-turn".into()),
             trace_id: None,
             started_at: Some(10),
             model_context_window: None,
@@ -33,6 +37,7 @@ fn projects_turn_lifecycle_without_prior_builder_state() {
     )));
     let completed = project(RolloutItem::EventMsg(EventMsg::TurnComplete(
         TurnCompleteEvent {
+            root_turn_id: Some("root-turn".into()),
             turn_id: "turn-1".to_string(),
             last_agent_message: None,
             error: None,
@@ -48,10 +53,15 @@ fn projects_turn_lifecycle_without_prior_builder_state() {
     assert_eq!(started.changed_turns[0].status, TurnStatus::InProgress);
     assert_eq!(started.changed_turns[0].started_at, Some(10));
     assert_eq!(
+        started.changed_turns[0].root_turn_id.as_deref(),
+        Some("root-turn")
+    );
+    assert_eq!(
         completed,
         ThreadHistoryChangeSet {
-            changed_turns: vec![ThreadHistoryTurnChange {
+            changed_turns: vec![ThreadHistoryTurnMetadata {
                 turn_id: "turn-1".to_string(),
+                root_turn_id: Some("root-turn".into()),
                 status: TurnStatus::Completed,
                 error: None,
                 started_at: Some(10),
@@ -66,12 +76,14 @@ fn projects_turn_lifecycle_without_prior_builder_state() {
 #[test]
 fn projects_failed_turn_completion_as_snapshot() {
     let error = ErrorEvent {
+        misalignment: None,
         message: "request failed".to_string(),
         codex_error_info: None,
     };
 
     let changes = project(RolloutItem::EventMsg(EventMsg::TurnComplete(
         TurnCompleteEvent {
+            root_turn_id: None,
             turn_id: "turn-1".to_string(),
             last_agent_message: None,
             error: Some(error),
@@ -85,10 +97,12 @@ fn projects_failed_turn_completion_as_snapshot() {
     assert_eq!(
         changes,
         ThreadHistoryChangeSet {
-            changed_turns: vec![ThreadHistoryTurnChange {
+            changed_turns: vec![ThreadHistoryTurnMetadata {
                 turn_id: "turn-1".to_string(),
+                root_turn_id: None,
                 status: TurnStatus::Failed,
                 error: Some(TurnError {
+                    misalignment: None,
                     message: "request failed".to_string(),
                     codex_error_info: None,
                     additional_details: None,
@@ -120,6 +134,8 @@ fn projects_completed_canonical_turn_items() {
         }],
         phase: None,
         memory_citation: None,
+        delivery: None,
+        questions: None,
     });
 
     let user_changes = project(item_completed(thread_id, "turn-1", user_item.clone()));
@@ -185,32 +201,49 @@ fn projects_optional_completed_item_lifecycle_timestamps() {
 fn ignores_legacy_abort_without_turn_id_and_context_only_records() {
     let aborted = project(RolloutItem::EventMsg(EventMsg::TurnAborted(
         TurnAbortedEvent {
+            root_turn_id: None,
             turn_id: None,
             reason: TurnAbortReason::Interrupted,
+            error: None,
             started_at: None,
             completed_at: None,
             duration_ms: None,
         },
     )));
-    let compacted = project(RolloutItem::Compacted(CompactedItem {
+    let compacted = project(RolloutItem::Compacted(Box::new(CompactedItem {
         message: String::new(),
         replacement_history: None,
+        retained_context: None,
+        guardian_history: None,
+        mcp_resource_origins: None,
         window_number: None,
         first_window_id: None,
         previous_window_id: None,
         window_id: None,
+        compaction_response_id: None,
+        latest_token_usage_record: None,
+        resume_metadata: None,
+    })));
+    let security_risk = project(RolloutItem::SecurityRiskScore(SecurityRiskScore {
+        scores: BTreeMap::from([("action_risk".to_string(), 0.92)]),
+        call_id: None,
+        action: None,
+        sampled_at: None,
     }));
 
     assert!(aborted.is_empty());
     assert!(compacted.is_empty());
+    assert!(security_risk.is_empty());
 }
 
 #[test]
 fn projects_identified_turn_aborts() {
     let changes = project(RolloutItem::EventMsg(EventMsg::TurnAborted(
         TurnAbortedEvent {
+            root_turn_id: Some("root-turn".into()),
             turn_id: Some("turn-1".to_string()),
             reason: TurnAbortReason::Interrupted,
+            error: None,
             started_at: Some(10),
             completed_at: Some(20),
             duration_ms: Some(10_000),
@@ -220,8 +253,9 @@ fn projects_identified_turn_aborts() {
     assert_eq!(
         changes,
         ThreadHistoryChangeSet {
-            changed_turns: vec![ThreadHistoryTurnChange {
+            changed_turns: vec![ThreadHistoryTurnMetadata {
                 turn_id: "turn-1".to_string(),
+                root_turn_id: Some("root-turn".into()),
                 status: TurnStatus::Interrupted,
                 error: None,
                 started_at: Some(10),

@@ -199,42 +199,11 @@ async fn command_exec_env_overrides_merge_with_server_environment_and_support_un
     Ok(())
 }
 
-#[derive(Clone, Copy)]
-enum CommandExecApplyPatchRollout {
-    Enabled,
-    Disabled,
-}
-
 #[tokio::test]
-async fn command_exec_apply_patch_preserves_line_endings_despite_client_override() -> Result<()> {
-    assert_command_exec_apply_patch_rollout(
-        CommandExecApplyPatchRollout::Enabled,
-        "0",
-        b"after\r\n",
-    )
-    .await
-}
-
-#[tokio::test]
-async fn command_exec_apply_patch_normalizes_line_endings_despite_stale_overrides() -> Result<()> {
-    assert_command_exec_apply_patch_rollout(CommandExecApplyPatchRollout::Disabled, "1", b"after\n")
-        .await
-}
-
-async fn assert_command_exec_apply_patch_rollout(
-    rollout: CommandExecApplyPatchRollout,
-    client_override: &str,
-    expected_contents: &[u8],
-) -> Result<()> {
+async fn command_exec_apply_patch_preserves_line_endings_by_default() -> Result<()> {
     let server = create_mock_responses_server_sequence_unchecked(Vec::new()).await;
     let codex_home = TempDir::new()?;
     create_config_toml(codex_home.path(), &server.uri(), "never")?;
-
-    let feature_enabled = matches!(rollout, CommandExecApplyPatchRollout::Enabled);
-    insert_command_exec_config(
-        codex_home.path(),
-        &format!("[features]\napply_patch_preserve_line_endings = {feature_enabled}\n"),
-    )?;
 
     let workspace = TempDir::new()?;
     let file_path = workspace.path().join("crlf.txt");
@@ -262,7 +231,7 @@ async fn assert_command_exec_apply_patch_rollout(
             cwd: Some(workspace.path().to_path_buf()),
             env: Some(HashMap::from([(
                 CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS_ENV_VAR.to_string(),
-                Some(client_override.to_string()),
+                Some("0".to_string()),
             )])),
             size: None,
             sandbox_policy: Some(SandboxPolicy::DangerFullAccess),
@@ -279,7 +248,7 @@ async fn assert_command_exec_apply_patch_rollout(
             stderr: String::new(),
         }
     );
-    assert_eq!(std::fs::read(file_path)?, expected_contents);
+    assert_eq!(std::fs::read(file_path)?, b"after\r\n");
     Ok(())
 }
 
@@ -327,6 +296,119 @@ async fn command_exec_accepts_permission_profile() -> Result<()> {
         }
     );
 
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn command_exec_enforces_managed_deny_read_requirements() -> Result<()> {
+    let server = create_mock_responses_server_sequence_unchecked(Vec::new()).await;
+    let codex_home = TempDir::new()?;
+    create_config_toml(codex_home.path(), &server.uri(), "never")?;
+    let denied_root = codex_home.path().join("private");
+    let nested_root = denied_root.join("nested");
+    std::fs::create_dir_all(&nested_root)?;
+    let denied_path = nested_root.join("secret.txt");
+    std::fs::write(&denied_path, "managed secret")?;
+    let user_denied_root = codex_home.path().join("user-private");
+    std::fs::create_dir_all(&user_denied_root)?;
+    let user_denied_path = user_denied_root.join("secret.txt");
+    std::fs::write(&user_denied_path, "user secret")?;
+    std::fs::write(
+        codex_home.path().join("requirements.toml"),
+        format!("[permissions.filesystem]\ndeny_read = [{denied_root:?}]\n"),
+    )?;
+    insert_command_exec_config(
+        codex_home.path(),
+        &format!(
+            "default_permissions = \"thread-policy\"\n\n[permissions.thread-policy.filesystem]\n\":root\" = \"read\"\n{user_denied_root:?} = \"deny\"\n\n[permissions.nested.filesystem]\n\":root\" = \"read\"\n{nested_root:?} = \"write\"\n"
+        ),
+    )?;
+    let mut app_server = TestAppServer::builder()
+        .with_codex_home(codex_home.path())
+        .without_auto_env()
+        .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
+        .await?;
+
+    let request = CommandExecParams {
+        command: vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            "cat \"$1\"".to_string(),
+            "sh".to_string(),
+            denied_path.to_string_lossy().into_owned(),
+        ],
+        process_id: None,
+        tty: false,
+        stream_stdin: false,
+        stream_stdout_stderr: false,
+        output_bytes_cap: None,
+        disable_output_cap: false,
+        disable_timeout: false,
+        timeout_ms: None,
+        cwd: Some(codex_home.path().to_path_buf()),
+        env: None,
+        size: None,
+        sandbox_policy: Some(SandboxPolicy::ReadOnly {
+            network_access: false,
+        }),
+        permission_profile: None,
+    };
+    let request_id = app_server
+        .send_command_exec_request(request.clone())
+        .await?;
+    let response: CommandExecResponse = app_server.read_response(request_id).await?;
+    assert_ne!(response.exit_code, 0);
+    assert!(!response.stdout.contains("managed secret"));
+
+    let mut user_request = request.clone();
+    *user_request
+        .command
+        .last_mut()
+        .expect("cat command includes a file path") = user_denied_path.to_string_lossy().into();
+    let request_id = app_server.send_command_exec_request(user_request).await?;
+    let response: CommandExecResponse = app_server.read_response(request_id).await?;
+    assert_eq!(
+        response,
+        CommandExecResponse {
+            exit_code: 0,
+            stdout: "user secret".to_string(),
+            stderr: String::new(),
+        }
+    );
+
+    for sandbox_policy in [
+        SandboxPolicy::DangerFullAccess,
+        SandboxPolicy::WorkspaceWrite {
+            writable_roots: vec![nested_root.try_into()?],
+            network_access: false,
+            exclude_tmpdir_env_var: false,
+            exclude_slash_tmp: false,
+        },
+    ] {
+        let request_id = app_server
+            .send_command_exec_request(CommandExecParams {
+                sandbox_policy: Some(sandbox_policy),
+                ..request.clone()
+            })
+            .await?;
+        let error = app_server
+            .read_stream_until_error_message(RequestId::Integer(request_id))
+            .await?;
+        assert!(error.error.message.contains("invalid sandbox policy"));
+    }
+
+    let request_id = app_server
+        .send_command_exec_request(CommandExecParams {
+            sandbox_policy: None,
+            permission_profile: Some("nested".to_string()),
+            ..request
+        })
+        .await?;
+    let error = app_server
+        .read_stream_until_error_message(RequestId::Integer(request_id))
+        .await?;
+    assert!(error.error.message.contains("invalid permission profile"));
     Ok(())
 }
 

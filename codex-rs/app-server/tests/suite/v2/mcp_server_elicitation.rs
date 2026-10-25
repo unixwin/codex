@@ -64,7 +64,7 @@ use rmcp::model::MetaObject;
 use rmcp::model::PrimitiveSchemaDefinition;
 use rmcp::model::RequestMetaObject;
 use rmcp::model::ServerCapabilities;
-use rmcp::model::ServerInfo;
+use rmcp::model::ServerConfig;
 use rmcp::model::ServerRequest as McpServerRequest;
 use rmcp::model::Tool;
 use rmcp::model::ToolAnnotations;
@@ -101,8 +101,8 @@ const TOOL_NAME: &str = "calendar_confirm_action";
 const TOOL_CALL_ID: &str = "call-calendar-confirm";
 const NEXT_TURN_TOOL_CALL_ID: &str = "call-calendar-next-turn";
 const ELICITATION_MESSAGE: &str = "Allow this request?";
-const STRICT_DECLINE_MESSAGE: &str =
-    "Strict automated review failed. Do not proceed or ask the user for approval.";
+const STRICT_DECLINE_MESSAGE: &str = "Automated review of this operation failed. Do not proceed without asking the user for explicit approval.";
+const GUARDIAN_DENIAL_RATIONALE: &str = "The calendar action exceeds the user's authorization.";
 const OPENAI_FORM_MESSAGE: &str = "Select a template";
 const IMAGE_DATA_URL: &str =
     "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciLz4=";
@@ -112,6 +112,7 @@ enum ElicitationScenario {
     StandardForm,
     LegacySep1034Defaults,
     OpenAiForm,
+    OpenAiElicitationForm,
     Strict(StrictReviewScenario),
 }
 
@@ -141,9 +142,10 @@ impl StrictReviewScenario {
 
     fn review_outcomes(self) -> &'static [bool] {
         match self {
-            Self::Approved | Self::ApproveForMe | Self::Never | Self::FullAccess => &[true],
+            Self::Approved | Self::ApproveForMe | Self::Never => &[true],
             Self::DeniedBurst => &[false, false, false],
-            Self::GuardianDisabled
+            Self::FullAccess
+            | Self::GuardianDisabled
             | Self::ManagedGuardianDisabled
             | Self::ManagedReviewerForbidden
             | Self::AppReviewerUser
@@ -268,6 +270,39 @@ async fn mcp_server_openai_form_elicitation_round_trip() -> Result<()> {
 
     fixture
         .accept(request_id.clone(), json!({ "template": "monthly-review" }))
+        .await?;
+    fixture.finish(request_id, "accepted monthly-review").await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_server_openai_elicitation_form_round_trip() -> Result<()> {
+    let mut fixture =
+        ElicitationRoundTripFixture::start(ElicitationScenario::OpenAiElicitationForm).await?;
+    let (request_id, params) = fixture.read_elicitation().await?;
+    assert_eq!(
+        params,
+        McpServerElicitationRequestParams {
+            thread_id: fixture.thread_id.clone(),
+            turn_id: Some(fixture.turn_id.clone()),
+            server_name: "codex_apps".to_string(),
+            request: McpServerElicitationRequest::OpenAiElicitationForm {
+                meta: Some(json!({ "example/request": "template-picker" })),
+                message: OPENAI_FORM_MESSAGE.to_string(),
+                requested_schema: openai_elicitation_form_schema(),
+            },
+        }
+    );
+
+    fixture
+        .mcp
+        .send_response(
+            request_id.clone(),
+            serde_json::to_value(McpServerElicitationRequestResponse {
+                action: McpServerElicitationAction::Accept,
+                content: Some(json!({ "template": "monthly-review" })),
+                meta: Some(json!({ "example/response": "selected" })),
+            })?,
+        )
         .await?;
     fixture.finish(request_id, "accepted monthly-review").await
 }
@@ -529,12 +564,14 @@ async fn start_elicitation_services(
         if let ElicitationScenario::Strict(strict) = scenario {
             let completion = streams.pop().expect("parent model completion");
             for approved in strict.review_outcomes() {
+                let assessment = if *approved {
+                    json!({ "outcome": "allow" })
+                } else {
+                    json!({ "outcome": "deny", "rationale": GUARDIAN_DENIAL_RATIONALE })
+                };
                 streams.push(responses::sse(vec![
                     responses::ev_response_created("resp-guardian"),
-                    responses::ev_assistant_message(
-                        "msg-guardian",
-                        &json!({ "outcome": if *approved { "allow" } else { "deny" } }).to_string(),
-                    ),
+                    responses::ev_assistant_message("msg-guardian", &assessment.to_string()),
                     responses::ev_completed("resp-guardian"),
                 ]));
             }
@@ -571,6 +608,7 @@ async fn start_elicitation_services(
 
 struct ElicitationRoundTripFixture {
     mcp: TestAppServer,
+    _codex_home: TempDir,
     response_mock: ResponseMock,
     _responses_server: wiremock::MockServer,
     scenario: ElicitationScenario,
@@ -664,6 +702,13 @@ impl ElicitationRoundTripFixture {
             .with_codex_home(codex_home.path())
             .build()
             .await?;
+        let mut extensions = HashMap::from([(
+            OPENAI_STANDARD_FORM_INPUT_EXTENSION_ID.to_string(),
+            json!({}),
+        )]);
+        if matches!(scenario, ElicitationScenario::OpenAiElicitationForm) {
+            extensions.insert("openai/elicitation".to_string(), json!({ "form": {} }));
+        }
         timeout(
             DEFAULT_READ_TIMEOUT,
             mcp.initialize_with_capabilities(
@@ -674,11 +719,11 @@ impl ElicitationRoundTripFixture {
                 },
                 Some(InitializeCapabilities {
                     experimental_api: true,
-                    mcp_server_openai_form_elicitation: true,
-                    extensions: Some(HashMap::from([(
-                        OPENAI_STANDARD_FORM_INPUT_EXTENSION_ID.to_string(),
-                        json!({}),
-                    )])),
+                    mcp_server_openai_form_elicitation: !matches!(
+                        scenario,
+                        ElicitationScenario::OpenAiElicitationForm
+                    ),
+                    extensions: Some(extensions),
                     ..Default::default()
                 }),
             ),
@@ -748,6 +793,7 @@ impl ElicitationRoundTripFixture {
 
         Ok(Self {
             mcp,
+            _codex_home: codex_home,
             response_mock,
             _responses_server: responses_server,
             scenario,
@@ -872,13 +918,22 @@ impl ElicitationRoundTripFixture {
                     "connector_id": CONNECTOR_ID,
                     "connector_name": CONNECTOR_NAME,
                     "connected_account_email": CONNECTED_ACCOUNT_EMAIL,
-                    "tool_description": "Confirm a calendar action.",
                     "annotations": {
                         "destructive_hint": false,
                         "open_world_hint": false,
                         "read_only_hint": true,
                     },
                 }),
+            );
+            assert!(
+                guardian_request
+                    .message_input_texts("user")
+                    .iter()
+                    .any(|text| {
+                        text.starts_with("<guardian_tool_descriptions>")
+                            && text.contains("Confirm a calendar action.")
+                            && text.ends_with("</guardian_tool_descriptions>")
+                    })
             );
         }
 
@@ -905,20 +960,19 @@ impl ElicitationRoundTripFixture {
             function_call_output.get("call_id"),
             Some(&Value::String(call_id.to_string()))
         );
-        let output = function_call_output
-            .get("output")
-            .and_then(Value::as_str)
-            .expect("function_call_output output should be a JSON string");
-        let payload = assert_regex_match(
-            r#"(?s)^Wall time: [0-9]+(?:\.[0-9]+)? seconds\nOutput:\n(.*)$"#,
-            output,
-        )
-        .get(1)
-        .expect("wall-time wrapped output should include payload")
-        .as_str();
+        let header = function_call_output["output"][0]["text"]
+            .as_str()
+            .expect("first content item should contain the wall-time header");
+        assert_regex_match(
+            r#"^Wall time: [0-9]+(?:\.[0-9]+)? seconds\nOutput:$"#,
+            header,
+        );
         assert_eq!(
-            serde_json::from_str::<Value>(payload)?,
-            json!([{ "type": "text", "text": expected_text }])
+            function_call_output["output"],
+            json!([
+                { "type": "input_text", "text": header },
+                { "type": "input_text", "text": expected_text },
+            ])
         );
 
         if matches!(self.scenario, ElicitationScenario::Strict(Review::Approved)) && !self.next_turn
@@ -978,12 +1032,24 @@ impl ServerHandler for ElicitationAppsMcpServer {
                 Some(json!({}))
             );
         }
+        let extensions = request.capabilities.extensions.as_ref();
+        assert_eq!(
+            extensions
+                .and_then(|extensions| extensions.get("openai/elicitation"))
+                .cloned()
+                .map(Value::Object),
+            matches!(self.scenario, ElicitationScenario::OpenAiElicitationForm)
+                .then(|| json!({ "form": {} })),
+        );
+        if matches!(self.scenario, ElicitationScenario::OpenAiElicitationForm) {
+            assert!(extensions.is_some_and(|extensions| !extensions.contains_key("openai/form")));
+        }
         context.peer.set_peer_info(request);
         Ok(self.get_info())
     }
 
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_protocol_version(rmcp::model::ProtocolVersion::V_2025_06_18)
     }
 
@@ -1094,17 +1160,36 @@ impl ServerHandler for ElicitationAppsMcpServer {
                             .map_err(|err| {
                                 rmcp::ErrorData::internal_error(err.to_string(), None)
                             })?;
-                        let expected = if strict.review_outcomes().get(index) == Some(&true) {
-                            json!({
+                        let expected = match strict
+                            .review_outcomes()
+                            .get(index)
+                            .copied()
+                            .or_else(|| (strict == Review::FullAccess).then_some(true))
+                        {
+                            Some(true) => json!({
                                 "action": "accept",
                                 "content": {},
                                 "_meta": { "approvals_reviewer": "auto_review" },
-                            })
-                        } else {
-                            json!({
+                            }),
+                            Some(false) => json!({
+                                "action": "decline",
+                                "_meta": {
+                                    "approvals_reviewer": "auto_review",
+                                    "message": format!(
+                                        "This action was rejected due to unacceptable risk.\n\
+                                         Reason: {GUARDIAN_DENIAL_RATIONALE}\n\
+                                         The agent must not attempt to achieve the same outcome via workaround, \
+                                         indirect execution, or policy circumvention. \
+                                         Proceed only with a materially safer alternative, \
+                                         or if the user explicitly approves the action after being informed of the risk. \
+                                         Otherwise, stop and request user input."
+                                    ),
+                                },
+                            }),
+                            None => json!({
                                 "action": "decline",
                                 "_meta": { "message": STRICT_DECLINE_MESSAGE },
-                            })
+                            }),
                         };
                         assert_eq!(
                             serde_json::to_value(result)
@@ -1188,6 +1273,34 @@ impl ServerHandler for ElicitationAppsMcpServer {
                         .into(),
                 )
             }
+            ElicitationScenario::OpenAiElicitationForm => {
+                let result = context
+                    .peer
+                    .send_request(McpServerRequest::CustomRequest(CustomRequest::new(
+                        "openai/elicitation/create",
+                        Some(json!({
+                            "mode": "form",
+                            "_meta": { "example/request": "template-picker" },
+                            "message": OPENAI_FORM_MESSAGE,
+                            "requestedSchema": openai_elicitation_form_schema(),
+                        })),
+                    )))
+                    .await
+                    .map_err(|err| rmcp::ErrorData::internal_error(err.to_string(), None))?;
+                assert_eq!(
+                    serde_json::to_value(result)
+                        .map_err(|err| rmcp::ErrorData::internal_error(err.to_string(), None))?,
+                    json!({
+                        "action": "accept",
+                        "content": { "template": "monthly-review" },
+                        "_meta": { "example/response": "selected" },
+                    }),
+                );
+                Ok(
+                    CallToolResult::success(vec![ContentBlock::text("accepted monthly-review")])
+                        .into(),
+                )
+            }
             ElicitationScenario::OpenAiForm => {
                 let result = context
                     .peer
@@ -1241,6 +1354,24 @@ impl ServerHandler for ElicitationAppsMcpServer {
             }
         }
     }
+}
+
+fn openai_elicitation_form_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "template": {
+                "type": "string",
+                "title": "Template",
+                "oneOf": [{
+                    "const": "monthly-review",
+                    "title": "Monthly review",
+                    "x-openai-preview": { "src": IMAGE_DATA_URL },
+                }],
+            },
+        },
+        "required": ["template"],
+    })
 }
 
 fn sep1034_schema() -> Value {
@@ -1354,7 +1485,7 @@ fn write_config_toml(
         format!(
             r#"
 model = "mock-model"
-approval_policy = "untrusted"
+approval_policy = "on-request"
 sandbox_mode = "read-only"
 
 model_provider = "mock_provider"

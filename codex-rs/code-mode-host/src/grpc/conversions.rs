@@ -3,12 +3,14 @@ use codex_code_mode_protocol::CodeModeToolKind;
 use codex_code_mode_protocol::ExecuteRequest;
 use codex_code_mode_protocol::FunctionCallOutputContentItem;
 use codex_code_mode_protocol::ImageDetail;
+use codex_code_mode_protocol::MissingCodeModeHostDuration;
 use codex_code_mode_protocol::RuntimeResponse;
 use codex_code_mode_protocol::ToolDefinition;
 use codex_code_mode_protocol::WaitOutcome;
 use codex_code_mode_protocol::grpc as proto;
 use codex_protocol::ToolName;
 use serde_json::Value as JsonValue;
+use tonic::Response;
 use tonic::Status;
 
 use super::validation;
@@ -29,12 +31,6 @@ pub(super) fn session_limits(
 
 pub(super) fn execute_request(request: proto::ExecuteRequest) -> Result<ExecuteRequest, Status> {
     validation::identifier(&request.tool_call_id, "tool call ID")?;
-    if request.enabled_tools.len() > validation::MAX_TOOL_DEFINITIONS {
-        return Err(Status::invalid_argument(format!(
-            "code-mode execution exceeds {} enabled tools",
-            validation::MAX_TOOL_DEFINITIONS
-        )));
-    }
     Ok(ExecuteRequest {
         tool_call_id: request.tool_call_id,
         source: request.source,
@@ -54,11 +50,6 @@ pub(super) fn execute_request(request: proto::ExecuteRequest) -> Result<ExecuteR
 
 fn tool_definition(definition: proto::ToolDefinition) -> Result<ToolDefinition, Status> {
     validation::identifier(&definition.name, "tool definition name")?;
-    validation::bounded(
-        &definition.description,
-        validation::MAX_TOOL_DESCRIPTION_BYTES,
-        "tool description",
-    )?;
     let name = definition
         .tool_name
         .ok_or_else(|| Status::invalid_argument("tool definition is missing its tool name"))?;
@@ -77,6 +68,7 @@ fn tool_definition(definition: proto::ToolDefinition) -> Result<ToolDefinition, 
             }
         },
         input_schema: json_field(definition.input_schema_json, "input schema")?,
+        input_schema_max_bytes: None,
         output_schema: json_field(definition.output_schema_json, "output schema")?,
     })
 }
@@ -90,51 +82,74 @@ fn json_field(value: Option<Vec<u8>>, field: &str) -> Result<Option<JsonValue>, 
         .transpose()
 }
 
-pub(super) fn execution_outcome(response: RuntimeResponse) -> proto::ExecutionOutcome {
-    let (cell_id, content_items, outcome) = match response {
+/// Preserves the response's timing; the host handler must record it first.
+pub(super) fn execution_outcome(
+    response: RuntimeResponse,
+) -> Result<proto::ExecutionOutcome, MissingCodeModeHostDuration> {
+    let (cell_id, content_items, outcome, code_mode_host_duration) = match response {
         RuntimeResponse::Yielded {
             cell_id,
             content_items,
+            code_mode_host_duration,
         } => (
             cell_id,
             content_items,
             proto::execution_outcome::Outcome::Yielded(proto::ExecutionYielded {}),
+            code_mode_host_duration,
         ),
         RuntimeResponse::Terminated {
             cell_id,
             content_items,
+            code_mode_host_duration,
         } => (
             cell_id,
             content_items,
             proto::execution_outcome::Outcome::Terminated(proto::ExecutionTerminated {}),
+            code_mode_host_duration,
         ),
         RuntimeResponse::Result {
             cell_id,
             content_items,
             error_text,
+            code_mode_host_duration,
+            ..
         } => (
             cell_id,
             content_items,
             proto::execution_outcome::Outcome::Completed(proto::ExecutionCompleted { error_text }),
+            code_mode_host_duration,
         ),
     };
-    proto::ExecutionOutcome {
+    let code_mode_host_duration = code_mode_host_duration.ok_or(MissingCodeModeHostDuration)?;
+    Ok(proto::ExecutionOutcome {
         cell_id: cell_id.to_string(),
         content_items: content_items.into_iter().map(content_item).collect(),
         outcome: Some(outcome),
-    }
+        code_mode_host_duration_ns: u64::try_from(code_mode_host_duration.as_nanos())
+            .unwrap_or(u64::MAX),
+    })
 }
 
-pub(super) fn wait_response(outcome: WaitOutcome) -> proto::WaitResponse {
+pub(super) fn wait_response(
+    outcome: WaitOutcome,
+) -> Result<Response<proto::WaitResponse>, MissingCodeModeHostDuration> {
+    let buffered = outcome.result_buffered_for();
     let state = match outcome {
         WaitOutcome::LiveCell(response) => {
-            proto::wait_response::State::LiveCell(execution_outcome(response))
+            proto::wait_response::State::LiveCell(execution_outcome(response)?)
         }
         WaitOutcome::MissingCell(response) => {
-            proto::wait_response::State::MissingCell(execution_outcome(response))
+            proto::wait_response::State::MissingCell(execution_outcome(response)?)
         }
     };
-    proto::WaitResponse { state: Some(state) }
+    let mut response = Response::new(proto::WaitResponse { state: Some(state) });
+    if let Some(buffered) = buffered {
+        let nanos = u64::try_from(buffered.as_nanos()).unwrap_or(u64::MAX);
+        response
+            .metadata_mut()
+            .insert(proto::RESULT_BUFFERED_FOR_NS_METADATA, nanos.into());
+    }
+    Ok(response)
 }
 
 fn content_item(item: FunctionCallOutputContentItem) -> proto::ContentItem {

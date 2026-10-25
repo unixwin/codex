@@ -9,8 +9,8 @@
 //!
 //! The flow is intentionally split into three steps: choose an action, choose
 //! whether to replace/add/remove a binding, then capture either one terminal
-//! key event or a bounded two-stroke key chord. Validation happens after
-//! capture by reusing runtime keymap resolution, so conflict rules stay
+//! key event, a bounded two-stroke chord, or the key following the configured
+//! leader. Validation reuses runtime keymap resolution, so conflict rules stay
 //! centralized in `keymap.rs` instead of being duplicated in the UI.
 //!
 //! This module does not persist config files directly. It emits app events with
@@ -21,6 +21,10 @@ mod actions;
 mod capture;
 mod debug;
 mod picker;
+
+#[cfg(test)]
+#[path = "keymap_setup/menu_tests.rs"]
+mod menu_tests;
 
 pub(crate) use actions::KeymapActionFilter;
 use capture::KeymapCaptureView;
@@ -42,21 +46,21 @@ use crossterm::event::KeyEvent;
 use crossterm::event::KeyModifiers;
 use ratatui::style::Stylize;
 use ratatui::text::Line;
+use ratatui::widgets::Paragraph;
+use ratatui::widgets::Wrap;
 
 use crate::app_event::AppEvent;
 use crate::app_event::KeymapCaptureMode;
 use crate::app_event::KeymapEditIntent;
 use crate::app_event_sender::AppEventSender;
-use crate::bottom_pane::ColumnWidthMode;
-use crate::bottom_pane::SelectionDescriptionLayout;
 use crate::bottom_pane::SelectionItem;
 use crate::bottom_pane::SelectionViewParams;
-use crate::bottom_pane::popup_consts::standard_popup_hint_line;
+use crate::bottom_pane::popup_consts::picker_hint_line_for_keymap;
 use crate::key_hint::KeyBinding;
 use crate::keymap::RuntimeKeymap;
 use crate::keymap::bindings_for_action;
 use crate::keymap::keymap_action_id;
-use crate::render::renderable::ColumnRenderable;
+use crate::style::accent_color;
 use actions::KEYMAP_ACTIONS;
 use actions::action_label;
 use actions::binding_slot;
@@ -66,7 +70,6 @@ use debug::KeymapDebugView;
 
 pub(crate) const KEYMAP_ACTION_MENU_VIEW_ID: &str = "keymap-action-menu";
 pub(crate) const KEYMAP_REPLACE_BINDING_MENU_VIEW_ID: &str = "keymap-replace-binding-menu";
-const KEYMAP_ACTION_MENU_MIN_DESCRIPTION_WIDTH: u16 = 24;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum KeymapEditOutcome {
@@ -84,17 +87,8 @@ fn key_binding_span(binding: &str) -> ratatui::text::Span<'static> {
     if binding == "unbound" {
         binding.to_string().dim()
     } else {
-        binding.to_string().cyan()
+        binding.to_string().fg(accent_color())
     }
-}
-
-fn keymap_action_menu_hint_line() -> Line<'static> {
-    Line::from(vec![
-        "enter".cyan(),
-        " select · ".dim(),
-        "esc".cyan(),
-        " back".dim(),
-    ])
 }
 
 fn open_capture_action(
@@ -115,8 +109,7 @@ fn open_capture_action(
 
 fn action_menu_item(
     name: &str,
-    description: &str,
-    selected_description: String,
+    description: String,
     context: &str,
     action: &str,
     intent: KeymapEditIntent,
@@ -124,8 +117,7 @@ fn action_menu_item(
 ) -> SelectionItem {
     SelectionItem {
         name: name.to_string(),
-        description: Some(description.to_string()),
-        selected_description: Some(selected_description),
+        description: Some(description),
         actions: vec![open_capture_action(
             context.to_string(),
             action.to_string(),
@@ -169,42 +161,38 @@ pub(crate) fn build_keymap_action_menu_params(
         .map(|descriptor| descriptor.description)
         .unwrap_or("Configure this shortcut.");
     let remove_disabled_reason =
-        (!custom_binding).then(|| "No custom root override to remove.".to_string());
+        (!custom_binding).then(|| "No custom root override to remove".to_string());
     let label = action_label(&action);
     let remove_context = context.clone();
     let remove_action = action.clone();
     let config_path = format!("tui.keymap.{context}.{action}");
     let source = if custom_binding {
-        "Custom root override".cyan()
+        "Custom root override".fg(accent_color())
     } else {
         "Default keymap".dim()
     };
-    let mut header = ColumnRenderable::new();
-    header.push(Line::from("Edit Shortcut".bold()));
-    header.push(Line::from(vec![
-        label.bold(),
-        " · ".dim(),
-        context_label.dim(),
-    ]));
-    header.push(Line::from(vec![
-        "Current ".dim(),
-        key_binding_span(&current_binding),
-        " · ".dim(),
-        source,
-    ]));
-    header.push(Line::from(vec![
-        "Config ".dim(),
-        format!("`{config_path}`").cyan(),
-    ]));
-    header.push(Line::from(description.to_string().dim()));
+    let header = vec![
+        Line::from("Edit Shortcut".bold()),
+        Line::from(vec![label.bold(), " · ".dim(), context_label.dim()]),
+        Line::from(vec![
+            "Current ".dim(),
+            key_binding_span(&current_binding),
+            " · ".dim(),
+            source,
+        ]),
+        Line::from(vec![
+            "Config ".dim(),
+            format!("`{config_path}`").fg(accent_color()),
+        ]),
+        Line::from(description.to_string().dim()),
+    ];
 
     let mut items = Vec::new();
     match active_binding_count {
         0 => {
             items.push(action_menu_item(
                 "Set key",
-                "Capture a key for this unbound action.",
-                "Capture one key and bind this action.".to_string(),
+                "Capture a key for this unbound action".to_string(),
                 &context,
                 &action,
                 KeymapEditIntent::ReplaceAll,
@@ -214,8 +202,7 @@ pub(crate) fn build_keymap_action_menu_params(
         1 => {
             items.push(action_menu_item(
                 "Replace binding",
-                "Capture a replacement key.",
-                format!("Capture one key and replace `{current_binding}`."),
+                format!("Capture a replacement key for `{current_binding}`"),
                 &context,
                 &action,
                 KeymapEditIntent::ReplaceAll,
@@ -223,8 +210,7 @@ pub(crate) fn build_keymap_action_menu_params(
             ));
             items.push(action_menu_item(
                 "Add alternate binding",
-                "Keep the current binding and add another key.",
-                format!("Capture one key and keep `{current_binding}` as an alternate."),
+                format!("Keep `{current_binding}` and add another key"),
                 &context,
                 &action,
                 KeymapEditIntent::AddAlternate,
@@ -236,10 +222,7 @@ pub(crate) fn build_keymap_action_menu_params(
             let replace_one_action = action.clone();
             items.push(SelectionItem {
                 name: "Replace one binding...".to_string(),
-                description: Some("Choose which existing binding to replace.".to_string()),
-                selected_description: Some(
-                    "Pick one current binding, then capture its replacement.".to_string(),
-                ),
+                description: Some("Choose which existing binding to replace".to_string()),
                 actions: vec![Box::new(move |tx| {
                     tx.send(AppEvent::OpenKeymapReplaceBindingMenu {
                         context: replace_one_context.clone(),
@@ -250,8 +233,7 @@ pub(crate) fn build_keymap_action_menu_params(
             });
             items.push(action_menu_item(
                 "Replace all bindings",
-                "Replace every current binding with one key.",
-                format!("Capture one key and replace `{current_binding}`."),
+                format!("Replace `{current_binding}` with one key"),
                 &context,
                 &action,
                 KeymapEditIntent::ReplaceAll,
@@ -259,8 +241,7 @@ pub(crate) fn build_keymap_action_menu_params(
             ));
             items.push(action_menu_item(
                 "Add alternate binding",
-                "Keep current bindings and add another key.",
-                format!("Capture one key and keep `{current_binding}`."),
+                format!("Keep `{current_binding}` and add another key"),
                 &context,
                 &action,
                 KeymapEditIntent::AddAlternate,
@@ -268,21 +249,47 @@ pub(crate) fn build_keymap_action_menu_params(
             ));
         }
     }
-    if active_binding_count == 0 {
+    if action != "leader" {
+        let leader_available = !runtime_keymap.chords.leader.is_empty();
+        items.push(SelectionItem {
+            name: "Use leader...".to_string(),
+            description: Some("Capture the key that follows the configured leader".to_string()),
+            disabled_reason: (!leader_available).then(|| "The leader is unbound".to_string()),
+            actions: vec![open_capture_action(
+                context.clone(),
+                action.clone(),
+                KeymapEditIntent::ReplaceAll,
+                KeymapCaptureMode::LeaderChord,
+            )],
+            ..Default::default()
+        });
+        if !leader_available {
+            items.push(SelectionItem {
+                name: "Configure leader...".to_string(),
+                description: Some("Set a leader before assigning this shortcut".to_string()),
+                actions: vec![Box::new(|tx| {
+                    tx.send(AppEvent::OpenKeymapActionMenu {
+                        context: "global".to_string(),
+                        action: "leader".to_string(),
+                    });
+                })],
+                ..Default::default()
+            });
+        }
+    }
+    if action != "leader" && active_binding_count == 0 {
         items.push(action_menu_item(
             "Set key chord",
-            "Capture two consecutive keys for this action.",
-            "Capture a two-stroke key chord.".to_string(),
+            "Capture two consecutive keys for this action".to_string(),
             &context,
             &action,
             KeymapEditIntent::ReplaceAll,
             KeymapCaptureMode::Chord,
         ));
-    } else {
+    } else if action != "leader" {
         items.push(action_menu_item(
             "Replace with key chord",
-            "Replace current bindings with a two-stroke key chord.",
-            format!("Capture two keys and replace `{current_binding}`."),
+            format!("Replace `{current_binding}` with a two-stroke key chord"),
             &context,
             &action,
             KeymapEditIntent::ReplaceAll,
@@ -290,8 +297,7 @@ pub(crate) fn build_keymap_action_menu_params(
         ));
         items.push(action_menu_item(
             "Add alternate key chord",
-            "Keep current bindings and add a two-stroke key chord.",
-            format!("Capture two keys and keep `{current_binding}`."),
+            format!("Keep `{current_binding}` and add a two-stroke key chord"),
             &context,
             &action,
             KeymapEditIntent::AddAlternate,
@@ -300,9 +306,7 @@ pub(crate) fn build_keymap_action_menu_params(
     }
     items.push(SelectionItem {
         name: "Remove custom binding".to_string(),
-        description: custom_binding.then(|| "Restore the default keymap binding.".to_string()),
-        selected_description: custom_binding
-            .then(|| "Delete the root override and use the default keymap again.".to_string()),
+        description: custom_binding.then(|| "Restore the default keymap binding".to_string()),
         disabled_reason: remove_disabled_reason,
         disabled_gutter_marker: Some("–"),
         actions: vec![Box::new(move |tx| {
@@ -315,26 +319,23 @@ pub(crate) fn build_keymap_action_menu_params(
     });
     items.push(SelectionItem {
         name: "Back to shortcuts".to_string(),
-        description: Some("Return to the shortcut list.".to_string()),
+        description: Some("Return to the shortcut list".to_string()),
         dismiss_on_select: true,
         ..Default::default()
     });
 
     SelectionViewParams {
+        allow_input_when_disconnected: true,
         view_id: Some(KEYMAP_ACTION_MENU_VIEW_ID),
-        header: Box::new(header),
+        header: Box::new(Paragraph::new(header).wrap(Wrap { trim: false })),
         footer_note: Some(Line::from(vec![
             "Changes write the root ".dim(),
-            "`tui.keymap.*`".cyan(),
+            "`tui.keymap.*`".fg(accent_color()),
             " override.".dim(),
         ])),
-        footer_hint: Some(keymap_action_menu_hint_line()),
+        footer_hint: Some(picker_hint_line_for_keymap(&runtime_keymap.list)),
         items,
-        col_width_mode: ColumnWidthMode::AutoAllRows,
-        description_layout: SelectionDescriptionLayout::StackBelowWhenNarrow {
-            min_description_width: KEYMAP_ACTION_MENU_MIN_DESCRIPTION_WIDTH,
-        },
-        ..Default::default()
+        ..SelectionViewParams::picker()
     }
 }
 
@@ -345,14 +346,15 @@ pub(crate) fn build_keymap_replace_binding_menu_params(
 ) -> SelectionViewParams {
     let bindings = active_binding_specs(runtime_keymap, &context, &action).unwrap_or_default();
     let label = action_label(&action);
-    let mut header = ColumnRenderable::new();
-    header.push(Line::from("Replace Binding".bold()));
-    header.push(Line::from(vec![
-        label.bold(),
-        " · ".dim(),
-        format!("{context}.{action}").dim(),
-    ]));
-    header.push(Line::from("Choose the binding to replace.".dim()));
+    let header = vec![
+        Line::from("Replace Binding".bold()),
+        Line::from(vec![
+            label.bold(),
+            " · ".dim(),
+            format!("{context}.{action}").dim(),
+        ]),
+        Line::from("Choose the binding to replace.".dim()),
+    ];
 
     let items = bindings
         .into_iter()
@@ -360,10 +362,7 @@ pub(crate) fn build_keymap_replace_binding_menu_params(
             [
                 SelectionItem {
                     name: binding.clone(),
-                    description: Some("Replace this binding.".to_string()),
-                    selected_description: Some(format!(
-                        "Capture a new key to replace `{binding}`."
-                    )),
+                    description: Some(format!("Replace `{binding}` with another key")),
                     actions: vec![open_capture_action(
                         context.clone(),
                         action.clone(),
@@ -377,8 +376,7 @@ pub(crate) fn build_keymap_replace_binding_menu_params(
                 },
                 SelectionItem {
                     name: format!("{binding} (key chord)"),
-                    description: Some("Replace this binding with a key chord.".to_string()),
-                    selected_description: Some(format!("Capture two keys to replace `{binding}`.")),
+                    description: Some(format!("Replace `{binding}` with a two-stroke key chord")),
                     actions: vec![open_capture_action(
                         context.clone(),
                         action.clone(),
@@ -389,16 +387,18 @@ pub(crate) fn build_keymap_replace_binding_menu_params(
                     ..Default::default()
                 },
             ]
+            .into_iter()
+            .take(if action == "leader" { 1 } else { 2 })
         })
         .collect();
 
     SelectionViewParams {
+        allow_input_when_disconnected: true,
         view_id: Some(KEYMAP_REPLACE_BINDING_MENU_VIEW_ID),
-        header: Box::new(header),
-        footer_hint: Some(keymap_action_menu_hint_line()),
+        header: Box::new(Paragraph::new(header).wrap(Wrap { trim: false })),
+        footer_hint: Some(picker_hint_line_for_keymap(&runtime_keymap.list)),
         items,
-        col_width_mode: ColumnWidthMode::Fixed,
-        ..Default::default()
+        ..SelectionViewParams::picker()
     }
 }
 
@@ -408,34 +408,42 @@ pub(crate) fn build_keymap_conflict_params(
     key: String,
     intent: KeymapEditIntent,
     error: String,
+    runtime_keymap: &RuntimeKeymap,
 ) -> SelectionViewParams {
-    let capture_mode = if key.contains(' ') {
+    let capture_mode = if key.starts_with("leader ") {
+        KeymapCaptureMode::LeaderChord
+    } else if key.contains(' ') {
         KeymapCaptureMode::Chord
     } else {
         KeymapCaptureMode::SingleKey
     };
     SelectionViewParams {
-        title: Some("Shortcut Conflict".to_string()),
-        subtitle: Some(format!("{context}.{action} cannot use `{key}`.")),
-        footer_note: Some(Line::from(error)),
-        footer_hint: Some(standard_popup_hint_line()),
+        allow_input_when_disconnected: true,
+        header: Box::new(
+            Paragraph::new(vec![
+                Line::from("Shortcut Conflict".bold()),
+                Line::from(format!("{context}.{action} cannot use `{key}`.").dim()),
+                Line::from(error.red()),
+            ])
+            .wrap(Wrap { trim: false }),
+        ),
+        footer_hint: Some(picker_hint_line_for_keymap(&runtime_keymap.list)),
         items: vec![
             SelectionItem {
                 name: "Pick another key".to_string(),
-                description: Some("Return to key capture for this action.".to_string()),
+                description: Some("Return to key capture for this action".to_string()),
                 actions: vec![open_capture_action(context, action, intent, capture_mode)],
                 dismiss_on_select: true,
                 ..Default::default()
             },
             SelectionItem {
                 name: "Cancel".to_string(),
-                description: Some("Leave keymap unchanged.".to_string()),
+                description: Some("Leave keymap unchanged".to_string()),
                 dismiss_on_select: true,
                 ..Default::default()
             },
         ],
-        col_width_mode: ColumnWidthMode::Fixed,
-        ..Default::default()
+        ..SelectionViewParams::picker()
     }
 }
 
@@ -583,7 +591,8 @@ pub(crate) fn active_binding_specs(
     context: &str,
     action: &str,
 ) -> Result<Vec<String>, String> {
-    if let Some(action_id) = keymap_action_id(context, action)
+    let action_id = keymap_action_id(context, action);
+    if let Some(action_id) = action_id
         && let Some(specs) = runtime_keymap.chords.configured_specs(action_id)
     {
         return Ok(specs.to_vec());
@@ -592,10 +601,43 @@ pub(crate) fn active_binding_specs(
     let bindings = bindings_for_action(runtime_keymap, context, action).ok_or_else(|| {
         format!("Unknown keymap action `{context}.{action}`. Reopen /keymap and choose an action.")
     })?;
-    bindings
+    let mut specs = bindings
         .iter()
+        .filter(|binding| !crate::keymap::is_dispatch_token(**binding))
         .map(|binding| binding_to_config_key_spec(*binding))
-        .collect()
+        .collect::<Result<Vec<_>, _>>()?;
+    if let Some(action_id) = action_id {
+        let chords: Vec<_> = runtime_keymap
+            .chords
+            .bindings
+            .iter()
+            .filter(|binding| binding.action == action_id)
+            .collect();
+        let available: std::collections::HashSet<_> = chords
+            .iter()
+            .map(|binding| (binding.chord.prefix, binding.chord.completion))
+            .collect();
+        for binding in &chords {
+            // An implicit default can yield to a different action on some leader aliases.
+            // Only persist the symbolic form when all aliases remain available.
+            let partial_leader = binding.spec.starts_with("leader ")
+                && runtime_keymap
+                    .chords
+                    .leader
+                    .iter()
+                    .any(|prefix| !available.contains(&(*prefix, binding.chord.completion)));
+            specs.push(if partial_leader {
+                format!(
+                    "{} {}",
+                    binding_to_config_key_spec(binding.chord.prefix)?,
+                    binding_to_config_key_spec(binding.chord.completion)?
+                )
+            } else {
+                binding.spec.clone()
+            });
+        }
+    }
+    Ok(dedup_bindings(specs))
 }
 
 fn dedup_bindings(bindings: Vec<String>) -> Vec<String> {
@@ -649,16 +691,21 @@ fn key_parts_to_config_key_spec(
     let (code, normalized_modifiers) = crate::key_hint::normalize_key_parts(code, modifiers);
     modifiers = normalized_modifiers;
 
-    let supported_modifiers = KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT;
+    let supported_modifiers =
+        KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT | KeyModifiers::SUPER;
     if !modifiers.difference(supported_modifiers).is_empty() {
         return Err(
-            "Only ctrl, alt, and shift modifiers can be stored in `tui.keymap`.".to_string(),
+            "Only ctrl, alt, shift, and super modifiers can be stored in `tui.keymap`.".to_string(),
         );
     }
 
     let key = match code {
         KeyCode::Enter => "enter".to_string(),
         KeyCode::Tab => "tab".to_string(),
+        KeyCode::BackTab => {
+            modifiers.insert(KeyModifiers::SHIFT);
+            "tab".to_string()
+        }
         KeyCode::Backspace => "backspace".to_string(),
         KeyCode::Esc => "esc".to_string(),
         KeyCode::Delete => "delete".to_string(),
@@ -708,6 +755,9 @@ fn format_key_spec(modifiers: KeyModifiers, key: &str) -> String {
     }
     if modifiers.contains(KeyModifiers::SHIFT) {
         parts.push("shift");
+    }
+    if modifiers.contains(KeyModifiers::SUPER) {
+        parts.push("super");
     }
     parts.push(key);
     parts.join("-")
@@ -805,6 +855,7 @@ mod tests {
             placeholder_text: "Ask Codex to do anything".to_string(),
             disable_paste_burst: false,
             animations_enabled: false,
+            effects: Default::default(),
             skills: Some(Vec::new()),
         });
         (pane, tx, rx)
@@ -986,7 +1037,6 @@ mod tests {
                     .join(".")
             })
             .collect::<Vec<_>>();
-
         assert_eq!(
             actions,
             vec![
@@ -1014,7 +1064,7 @@ mod tests {
                 let selectable = tab.items.iter().filter(|item| !item.is_disabled).count();
                 format!("tab: {} ({selectable} selectable)", tab.label)
             })
-            .chain(all_tab.items.iter().take(12).map(|item| {
+            .chain(all_tab.items.iter().take(13).map(|item| {
                 format!(
                     "{} | {} | {}",
                     item.name,
@@ -1026,6 +1076,26 @@ mod tests {
             .join("\n");
 
         assert_snapshot!("keymap_picker_first_actions", snapshot);
+        let agents = all_tab
+            .items
+            .iter()
+            .filter(|item| {
+                item.search_value
+                    .as_deref()
+                    .unwrap_or_default()
+                    .starts_with("Agents ")
+            })
+            .map(|item| {
+                format!(
+                    "{} | {} | {}",
+                    item.name,
+                    item.description.as_deref().unwrap_or_default(),
+                    item.search_value.as_deref().unwrap_or_default()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_snapshot!("keymap_picker_agents_actions", agents);
     }
 
     #[test]
@@ -1057,16 +1127,36 @@ mod tests {
     #[test]
     fn picker_unbound_tab_lists_default_unbound_actions() {
         let runtime = RuntimeKeymap::defaults();
+        for (context, action) in [
+            ("vim_normal", "jump_top"),
+            ("vim_operator", "motion_jump_top"),
+        ] {
+            assert_eq!(
+                active_binding_specs(&runtime, context, action).expect("native Vim chord"),
+                ["g g"]
+            );
+        }
         let params = build_keymap_picker_params(&runtime, &TuiKeymap::default());
         let unbound_tab = selection_tab(&params, KEYMAP_UNBOUND_TAB_ID);
 
-        assert_eq!(unbound_tab.items.len(), 2);
-        assert_eq!(unbound_tab.items[0].name, "Toggle Vim Mode");
-        assert_eq!(unbound_tab.items[0].description.as_deref(), Some("unbound"));
-        assert!(!unbound_tab.items[0].is_disabled);
-        assert_eq!(unbound_tab.items[1].name, "Kill Whole Line");
-        assert_eq!(unbound_tab.items[1].description.as_deref(), Some("unbound"));
-        assert!(!unbound_tab.items[1].is_disabled);
+        assert_eq!(
+            unbound_tab
+                .items
+                .iter()
+                .map(|item| (
+                    item.name.as_str(),
+                    item.description.as_deref(),
+                    item.is_disabled
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                ("Open Agents", Some("unbound"), false),
+                ("Toggle Vim Mode", Some("unbound"), false),
+                ("Previous Permission Mode", Some("unbound"), false),
+                ("Next Permission Mode", Some("unbound"), false),
+                ("Kill Whole Line", Some("unbound"), false),
+            ]
+        );
     }
 
     #[test]
@@ -1081,7 +1171,7 @@ mod tests {
         assert_eq!(debug_tab.items[0].name, "Inspect keypresses");
         assert_eq!(
             debug_tab.items[0].description.as_deref(),
-            Some("Press Enter to start. Then press any key to inspect it; Ctrl+C exits.")
+            Some("Press Enter, then any key to inspect it (Ctrl+C exits)")
         );
         assert!(
             params
@@ -1107,6 +1197,77 @@ mod tests {
             params.initial_selected_idx,
             all_tab.items.iter().position(|item| item.name == "Submit")
         );
+    }
+
+    #[test]
+    fn picker_repeat_and_redo_render_snapshots() {
+        let runtime = RuntimeKeymap::defaults();
+        let params = build_keymap_picker_params_for_selected_action(
+            &runtime,
+            &TuiKeymap::default(),
+            "vim_normal",
+            "repeat_last_change",
+        );
+        let rendered = render_picker(params, /*width*/ 120);
+        let repeat_row = rendered
+            .lines()
+            .find(|line| line.contains("Repeat Last Change"))
+            .expect("repeat-last-change row should render");
+
+        assert_snapshot!("keymap_picker_repeat_last_change", repeat_row);
+
+        let params = build_keymap_picker_params_for_selected_action(
+            &runtime,
+            &TuiKeymap::default(),
+            "vim_normal",
+            "redo",
+        );
+        let rendered = render_picker(params, /*width*/ 120);
+        let redo_row = rendered
+            .lines()
+            .find(|line| line.contains("Redo"))
+            .expect("redo row should render");
+
+        assert_snapshot!("keymap_picker_redo", redo_row);
+    }
+
+    #[test]
+    fn picker_voice_toggle_snapshot() {
+        assert_snapshot!(
+            "keymap_voice_toggle",
+            render_picker(
+                build_keymap_action_menu_params(
+                    "chat".into(),
+                    "toggle_voice".into(),
+                    &RuntimeKeymap::defaults(),
+                    &TuiKeymap::default(),
+                ),
+                /*width*/ 80,
+            )
+        );
+    }
+
+    #[test]
+    fn picker_question_actions_snapshot() {
+        let runtime = RuntimeKeymap::defaults();
+        let descriptions = ["edit_queued_message", "prompt_stack_back", "skip_question"]
+            .map(|action| {
+                render_picker(
+                    build_keymap_action_menu_params(
+                        "chat".into(),
+                        action.into(),
+                        &runtime,
+                        &TuiKeymap::default(),
+                    ),
+                    /*width*/ 120,
+                )
+                .split("\n\n")
+                .next()
+                .unwrap()
+                .to_string()
+            })
+            .join("\n\n");
+        assert_snapshot!("keymap_question_action_descriptions", descriptions);
     }
 
     #[test]
@@ -1146,6 +1307,15 @@ mod tests {
         let params = build_keymap_picker_params(&runtime, &TuiKeymap::default());
 
         assert_snapshot!("keymap_picker_narrow", render_picker(params, /*width*/ 78));
+    }
+
+    #[test]
+    fn picker_editor_render_snapshot() {
+        let runtime = RuntimeKeymap::defaults();
+        let mut params = build_keymap_picker_params(&runtime, &TuiKeymap::default());
+        params.initial_tab_id = Some("editor-shortcuts".to_string());
+
+        assert_snapshot!("keymap_picker_editor", render_picker(params, /*width*/ 120));
     }
 
     #[test]
@@ -1269,6 +1439,20 @@ mod tests {
         .join("\n");
 
         assert_snapshot!("keymap_action_menu", snapshot);
+
+        for params in [unbound_params, single_params, multi_params, replace_params] {
+            let item_count = params.items.len();
+            let mut view =
+                ListSelectionView::new(params, app_event_sender(), RuntimeKeymap::defaults().list);
+            let initial = render_picker_from_view(&view, /*width*/ 160).replace('›', " ");
+            for _ in 1..item_count {
+                view.handle_key_event(KeyEvent::from(KeyCode::Down));
+                assert_eq!(
+                    render_picker_from_view(&view, /*width*/ 160).replace('›', " "),
+                    initial,
+                );
+            }
+        }
     }
 
     #[test]
@@ -1315,7 +1499,7 @@ mod tests {
         let back = selection_item(&params, "Back to shortcuts");
         assert_eq!(
             remove.disabled_reason.as_deref(),
-            Some("No custom root override to remove.")
+            Some("No custom root override to remove")
         );
         assert!(
             !replace.dismiss_on_select,
@@ -1375,7 +1559,7 @@ mod tests {
         let mut view = build_keymap_debug_view(&RuntimeKeymap::defaults(), &TuiKeymap::default());
         view.show_delayed_hint_for_test();
 
-        view.handle_key_event(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        view.handle_key_event(KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE));
 
         let rendered = render_debug(&view, /*width*/ 100);
         assert!(!rendered.contains("Still waiting?"));
@@ -1610,12 +1794,12 @@ mod tests {
     fn key_capture_serializes_modifier_order_for_config() {
         let event = KeyEvent::new(
             KeyCode::Char('K'),
-            KeyModifiers::CONTROL | KeyModifiers::ALT,
+            KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
         );
 
         assert_eq!(
             key_event_to_config_key_spec(event),
-            Ok("ctrl-alt-shift-k".to_string())
+            Ok("ctrl-alt-shift-super-k".to_string())
         );
     }
 
@@ -1624,6 +1808,14 @@ mod tests {
         assert_eq!(
             key_event_to_config_key_spec(KeyEvent::new(KeyCode::PageDown, KeyModifiers::SHIFT)),
             Ok("shift-page-down".to_string())
+        );
+        assert_eq!(
+            key_event_to_config_key_spec(KeyEvent::from(KeyCode::BackTab)),
+            Ok("shift-tab".to_string())
+        );
+        assert_eq!(
+            key_event_to_config_key_spec(KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT)),
+            Ok("shift-tab".to_string())
         );
     }
 
@@ -1799,6 +1991,25 @@ mod tests {
                 KeybindingSpec("ctrl-shift-b".to_string())
             ]))
         );
+    }
+
+    #[test]
+    fn add_alternate_preserves_super_default_binding() {
+        let runtime = RuntimeKeymap::defaults();
+        let outcome = keymap_with_edit(
+            &TuiKeymap::default(),
+            &runtime,
+            "editor",
+            "move_line_start",
+            "f12",
+            &KeymapEditIntent::AddAlternate,
+        )
+        .expect("add alternate");
+
+        let KeymapEditOutcome::Updated { bindings, .. } = outcome else {
+            panic!("expected updated keymap");
+        };
+        assert_eq!(bindings, vec!["home", "ctrl-a", "super-left", "f12"]);
     }
 
     #[test]

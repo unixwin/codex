@@ -8,6 +8,8 @@ mod info;
 mod operations;
 mod platform;
 mod status;
+mod trust;
+mod worktree;
 
 /// Git configuration that rejects implicitly discovered bare repositories while
 /// preserving repositories selected explicitly through `GIT_DIR` or `--git-dir`.
@@ -26,6 +28,7 @@ pub use baseline::diff_since_latest_init;
 pub use baseline::ensure_git_baseline_repository;
 pub use baseline::reset_git_repository;
 pub use branch::merge_base_with_head;
+pub use codex_protocol::SanitizedGitUrl;
 pub use codex_protocol::protocol::GitSha;
 pub use errors::GitToolingError;
 pub use fsmonitor::FsmonitorOverride;
@@ -38,6 +41,7 @@ pub use info::canonicalize_git_remote_url;
 pub use info::collect_git_info;
 pub use info::current_branch_name;
 pub use info::default_branch_name;
+pub use info::get_git_origin_url;
 pub use info::get_git_remote_urls;
 pub use info::get_git_remote_urls_assume_git_repo;
 pub use info::get_git_repo_root;
@@ -45,6 +49,11 @@ pub use info::get_head_commit_hash;
 pub use info::git_diff_to_remote;
 pub use info::local_git_branches;
 pub use info::recent_commits;
-pub use info::resolve_root_git_project_for_trust;
+pub use operations::git_config_override_env;
 pub use platform::create_symlink;
 pub use status::get_has_changes_in_repo;
+pub use trust::resolve_root_git_project_for_trust;
+pub use trust::resolve_root_git_project_uri_for_trust;
+pub use worktree::RepositoryIdentity;
+pub use worktree::linked_worktree_cwds;
+pub use worktree::repository_identity;

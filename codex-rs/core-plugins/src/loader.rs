@@ -1,6 +1,9 @@
+use crate::PluginGitMode;
 use crate::app_mcp_routing::apply_app_mcp_routing_policy;
 use crate::app_mcp_routing::apps_route_available;
+use crate::app_mcp_routing::plugin_supports_apps;
 use crate::is_openai_curated_marketplace_name;
+use crate::manifest::ManifestCache;
 use crate::manifest::PluginManifest;
 use crate::manifest::PluginManifestFormat;
 use crate::manifest::PluginManifestHooks;
@@ -28,6 +31,7 @@ use codex_config::types::McpServerConfig;
 use codex_config::types::McpServerTransportConfig;
 use codex_config::types::PluginConfig;
 use codex_config::types::PluginMcpServerConfig;
+use codex_config::types::PluginsConfigToml;
 use codex_connectors::parse_plugin_app_config;
 use codex_connectors::parse_plugin_app_config_value;
 use codex_mcp::parse_agent_plugin_mcp_config;
@@ -46,20 +50,24 @@ use codex_skills::SkillRootLoadRequest;
 use codex_skills::SkillRootLoader;
 use codex_skills::SkillRootSnapshots;
 use codex_utils_absolute_path::AbsolutePathBuf;
+use codex_utils_path_uri::PathUri;
 use codex_utils_plugins::PluginIdentity;
 use codex_utils_plugins::PluginSkillRoot;
 use codex_utils_plugins::SkillDiscoveryMode;
 use codex_utils_plugins::find_plugin_manifest_path;
 use codex_utils_plugins::migrated_command_skills_root;
+use serde::Deserialize;
 use serde_json::Value as JsonValue;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 use tempfile::TempDir;
 use tracing::instrument;
 use tracing::warn;
+
+#[path = "agent_plugin_mcp_overlay.rs"]
+mod agent_plugin_mcp_overlay;
 
 const DEFAULT_SKILLS_DIR_NAME: &str = "skills";
 const DEFAULT_HOOKS_CONFIG_FILE: &str = "hooks/hooks.json";
@@ -126,8 +134,11 @@ pub(crate) fn log_plugin_load_errors(plugins: &[LoadedPlugin<McpServerConfig>]) 
 
 /// Load configured plugins without applying auth-dependent runtime policies.
 #[instrument(level = "trace", skip_all)]
+// Keep validated policy with the existing snapshot inputs instead of reparsing layers.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn load_plugins_from_layer_stack(
     config_layer_stack: &ConfigLayerStack,
+    plugin_policy: &codex_config::types::PluginsConfigToml,
     remote_installed_plugins_snapshot: RemoteInstalledPluginsSnapshot,
     store: &PluginStore,
     plugin_skill_snapshots: Option<&SkillRootSnapshots<PluginSkillRoot>>,
@@ -142,6 +153,7 @@ pub(crate) async fn load_plugins_from_layer_stack(
     } = remote_installed_plugins_snapshot;
     load_plugins_from_layer_stack_with_scope(
         config_layer_stack,
+        plugin_policy,
         extra_plugins,
         store,
         remote_global_catalog_active,
@@ -158,17 +170,22 @@ pub(crate) async fn load_plugins_from_layer_stack(
 
 async fn load_plugins_from_layer_stack_with_scope(
     config_layer_stack: &ConfigLayerStack,
+    plugin_policy: &codex_config::types::PluginsConfigToml,
     extra_plugins: HashMap<String, PluginConfig>,
     store: &PluginStore,
     remote_global_catalog_active: bool,
     scope: PluginLoadScope<'_>,
 ) -> Vec<LoadedPlugin<McpServerConfig>> {
-    let configured_plugins = merge_configured_plugins_with_remote_installed(
+    let mut configured_plugins = merge_configured_plugins_with_remote_installed(
         configured_plugins_from_stack(config_layer_stack, store.codex_home().as_path()),
         extra_plugins,
         store,
         remote_global_catalog_active,
     );
+    for (plugin_id, plugin) in &mut configured_plugins {
+        plugin.enabled =
+            Some(plugin.enabled.unwrap_or(true) && plugin_policy.allows_plugin(plugin_id));
+    }
     let mut configured_plugins: Vec<_> = configured_plugins.into_iter().collect();
     configured_plugins.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
 
@@ -197,6 +214,7 @@ async fn load_plugins_from_layer_stack_with_scope(
 /// Load hooks from enabled plugins without loading their skills, MCP servers, or apps.
 pub async fn load_plugin_hooks_from_layer_stack(
     config_layer_stack: &ConfigLayerStack,
+    plugin_policy: &codex_config::types::PluginsConfigToml,
     extra_plugins: HashMap<String, PluginConfig>,
     store: &PluginStore,
     target_curated_marketplace: TargetCuratedMarketplace,
@@ -204,6 +222,7 @@ pub async fn load_plugin_hooks_from_layer_stack(
 ) -> PluginHookLoadOutcome {
     let mut plugins = load_plugins_from_layer_stack_with_scope(
         config_layer_stack,
+        plugin_policy,
         extra_plugins,
         store,
         remote_global_catalog_active,
@@ -234,6 +253,14 @@ fn merge_configured_plugins_with_remote_installed(
     remote_global_catalog_active: bool,
 ) -> HashMap<String, PluginConfig> {
     if remote_global_catalog_active {
+        // Older Desktop clients can still sync bundled Sites to an independently updated
+        // SSH app-server. A cached remote install takes precedence, even when disabled.
+        if extra_plugins.contains_key("sites@openai-curated-remote") {
+            configured_plugins.remove("sites@openai-bundled");
+        }
+        if extra_plugins.contains_key("visualize@openai-curated-remote") {
+            configured_plugins.remove("visualize@openai-bundled");
+        }
         configured_plugins.retain(|plugin_key, _| match PluginId::parse(plugin_key) {
             Ok(plugin_id) => plugin_id.marketplace_name != crate::OPENAI_CURATED_MARKETPLACE_NAME,
             Err(_) => true,
@@ -355,7 +382,10 @@ pub fn remote_installed_plugins_to_config(
             Some((
                 plugin_id.as_key(),
                 PluginConfig {
-                    enabled: plugin.enabled,
+                    enabled: Some(plugin.enabled),
+                    remote_plugin_id: None,
+                    release_id: None,
+                    auto_provision: None,
                     mcp_servers: HashMap::new(),
                 },
             ))
@@ -496,6 +526,7 @@ pub(crate) fn refresh_non_curated_plugin_cache(
         codex_home,
         additional_roots,
         configured_plugin_keys,
+        PluginGitMode::Automatic,
     ))
 }
 
@@ -503,12 +534,14 @@ pub(crate) fn refresh_non_curated_plugin_cache_detailed(
     codex_home: &Path,
     additional_roots: &[AbsolutePathBuf],
     configured_plugin_keys: &[String],
+    git_mode: PluginGitMode,
 ) -> Result<NonCuratedCacheRefreshOutcome, String> {
     refresh_non_curated_plugin_cache_with_mode(
         codex_home,
         additional_roots,
         configured_plugin_keys,
         NonCuratedCacheRefreshMode::IfVersionChanged,
+        git_mode,
     )
 }
 
@@ -522,6 +555,7 @@ pub(crate) fn refresh_non_curated_plugin_cache_force_reinstall(
         codex_home,
         additional_roots,
         configured_plugin_keys,
+        PluginGitMode::Automatic,
     ))
 }
 
@@ -529,12 +563,14 @@ pub(crate) fn refresh_non_curated_plugin_cache_force_reinstall_detailed(
     codex_home: &Path,
     additional_roots: &[AbsolutePathBuf],
     configured_plugin_keys: &[String],
+    git_mode: PluginGitMode,
 ) -> Result<NonCuratedCacheRefreshOutcome, String> {
     refresh_non_curated_plugin_cache_with_mode(
         codex_home,
         additional_roots,
         configured_plugin_keys,
         NonCuratedCacheRefreshMode::ForceReinstall,
+        git_mode,
     )
 }
 
@@ -543,6 +579,7 @@ fn refresh_non_curated_plugin_cache_with_mode(
     additional_roots: &[AbsolutePathBuf],
     configured_plugin_keys: &[String],
     mode: NonCuratedCacheRefreshMode,
+    git_mode: PluginGitMode,
 ) -> Result<NonCuratedCacheRefreshOutcome, String> {
     let mut configured_non_curated_plugin_ids = configured_plugin_keys
         .iter()
@@ -644,9 +681,10 @@ fn refresh_non_curated_plugin_cache_with_mode(
         };
         let refresh_result = (|| -> Result<bool, String> {
             let materialized =
-                materialize_marketplace_plugin_source(codex_home, &source).map_err(|err| {
-                    format!("failed to materialize plugin source for {plugin_key}: {err}")
-                })?;
+                materialize_marketplace_plugin_source_with_mode(codex_home, &source, git_mode)
+                    .map_err(|err| {
+                        format!("failed to materialize plugin source for {plugin_key}: {err}")
+                    })?;
             let source_path = materialized.path;
             let plugin_version = match manifest_fallback_contents.as_deref() {
                 Some(manifest_contents) => plugin_version_for_source_with_fallback_manifest(
@@ -712,14 +750,14 @@ fn is_full_git_sha(value: &str) -> bool {
     value.len() == 40 && value.chars().all(|ch| ch.is_ascii_hexdigit())
 }
 
-fn configured_plugins_from_user_config_value(
+fn configured_plugins_from_config_value(
     user_config: &toml::Value,
 ) -> HashMap<String, PluginConfig> {
     let Some(plugins_value) = user_config.get("plugins") else {
         return HashMap::new();
     };
-    match plugins_value.clone().try_into() {
-        Ok(plugins) => plugins,
+    match PluginsConfigToml::deserialize(plugins_value.clone()) {
+        Ok(plugins) => plugins.plugins,
         Err(err) => {
             warn!("invalid plugins config: {err}");
             HashMap::new()
@@ -758,7 +796,7 @@ fn configured_plugins_from_codex_home(
         }
     };
 
-    configured_plugins_from_user_config_value(&user_config)
+    configured_plugins_from_config_value(&user_config)
 }
 
 fn configured_plugin_ids(
@@ -828,7 +866,7 @@ async fn load_plugin(
         plugin_namespace: None,
         manifest_description: None,
         root,
-        enabled: plugin.enabled,
+        enabled: plugin.enabled.unwrap_or(true),
         skill_roots: Vec::new(),
         skill_discovery_mode: SkillDiscoveryMode::Recursive,
         disabled_skill_paths: HashSet::new(),
@@ -840,7 +878,7 @@ async fn load_plugin(
         error: None,
     };
 
-    if !plugin.enabled {
+    if !loaded_plugin.enabled {
         return loaded_plugin;
     }
 
@@ -873,7 +911,7 @@ async fn load_plugin(
         return loaded_plugin;
     }
 
-    let Some(loaded_manifest) = load_plugin_manifest_with_format(plugin_root.as_path()) else {
+    let Some(loaded_manifest) = store.manifest_cache.load(plugin_root.as_path()) else {
         loaded_plugin.error = Some("missing or invalid plugin.json".to_string());
         return loaded_plugin;
     };
@@ -925,8 +963,9 @@ async fn load_plugin(
                 loaded_manifest.format,
             )
             .await;
-            if loaded_manifest.format == PluginManifestFormat::Legacy {
-                loaded_plugin.apps = load_plugin_apps(plugin_root.as_path()).await;
+            if plugin_supports_apps(loaded_manifest.format, &loaded_plugin_id) {
+                loaded_plugin.apps =
+                    load_plugin_apps_from_manifest(plugin_root.as_path(), manifest_paths).await;
             }
         }
         PluginLoadScope::HooksOnly => {}
@@ -948,7 +987,10 @@ async fn load_plugin(
 }
 
 fn apply_plugin_mcp_server_policy(config: &mut McpServerConfig, policy: &PluginMcpServerConfig) {
-    config.enabled = policy.enabled;
+    config.enabled = policy.enabled && !policy.has_unsupported_ema_auth;
+    if policy.has_unsupported_ema_auth {
+        config.auth = codex_config::McpServerAuth::EmaAuth;
+    }
     if let Some(approval_mode) = policy.default_tools_approval_mode {
         config.default_tools_approval_mode = Some(approval_mode);
     }
@@ -963,6 +1005,7 @@ fn apply_plugin_mcp_server_policy(config: &mut McpServerConfig, policy: &PluginM
         if let Some(approval_mode) = tool_policy.approval_mode {
             tool_config.approval_mode = Some(approval_mode);
         }
+        tool_config.restrict_output_token_limit(tool_policy.output_token_limit);
     }
 }
 
@@ -1000,7 +1043,7 @@ impl PluginSkillInventory {
 #[derive(Debug, Clone)]
 pub struct ResolvedPluginSkills {
     pub skills: Vec<SkillMetadata>,
-    pub disabled_skill_paths: HashSet<AbsolutePathBuf>,
+    pub disabled_skill_paths: HashSet<PathUri>,
     pub had_errors: bool,
 }
 
@@ -1012,7 +1055,7 @@ impl ResolvedPluginSkills {
 
 fn contains_enabled_skill(
     skills: &[SkillMetadata],
-    disabled_skill_paths: &HashSet<AbsolutePathBuf>,
+    disabled_skill_paths: &HashSet<PathUri>,
 ) -> bool {
     skills
         .iter()
@@ -1056,7 +1099,7 @@ pub(crate) async fn load_plugin_skill_inventory(
     }
 }
 
-fn plugin_skill_roots(
+pub(crate) fn plugin_skill_roots(
     plugin_root: &AbsolutePathBuf,
     manifest_paths: &PluginManifestPaths,
     manifest_format: PluginManifestFormat,
@@ -1109,9 +1152,9 @@ fn default_mcp_config_paths(plugin_root: &Path) -> Vec<AbsolutePathBuf> {
     paths
 }
 
-pub async fn load_plugin_apps(plugin_root: &Path) -> Vec<AppDeclaration> {
+pub async fn load_plugin_apps(plugin_root: &Path, plugin_id: &PluginId) -> Vec<AppDeclaration> {
     if let Some(loaded_manifest) = load_plugin_manifest_with_format(plugin_root) {
-        if loaded_manifest.format == PluginManifestFormat::AgentPlugin {
+        if !plugin_supports_apps(loaded_manifest.format, plugin_id) {
             return Vec::new();
         }
         return load_plugin_apps_from_manifest(plugin_root, &loaded_manifest.manifest.paths).await;
@@ -1308,12 +1351,13 @@ async fn load_apps_from_paths(
     app_declarations
 }
 
-pub async fn plugin_capability_summary_from_root(
+pub(crate) async fn plugin_capability_summary_from_root(
     plugin_id: &PluginId,
     plugin_root: &AbsolutePathBuf,
     skill_root_loader: &dyn SkillRootLoader<PluginSkillRoot>,
+    manifest_cache: &ManifestCache,
 ) -> Option<PluginCapabilitySummary> {
-    let loaded_manifest = load_plugin_manifest_with_format(plugin_root.as_path())?;
+    let loaded_manifest = manifest_cache.load(plugin_root.as_path())?;
     let manifest_format = loaded_manifest.format;
     let manifest = loaded_manifest.manifest;
     let plugin_identity = PluginIdentity {
@@ -1354,10 +1398,10 @@ pub async fn plugin_capability_summary_from_root(
     mcp_server_names.sort_unstable();
     mcp_server_names.dedup();
 
-    let app_declarations = if manifest_format == PluginManifestFormat::AgentPlugin {
-        Vec::new()
-    } else {
+    let app_declarations = if plugin_supports_apps(manifest_format, plugin_id) {
         load_plugin_apps_from_manifest(plugin_root.as_path(), manifest_paths).await
+    } else {
+        Vec::new()
     };
     let app_connector_ids = app_connector_ids_from_declarations(&app_declarations);
 
@@ -1375,12 +1419,19 @@ pub async fn plugin_capability_summary_from_root(
 /// Loads plugin MCP servers without applying user-specific policy overrides.
 pub async fn load_plugin_mcp_servers(
     plugin_root: &Path,
+    plugin_id: &PluginId,
     auth_mode: Option<AuthMode>,
 ) -> HashMap<String, McpServerConfig> {
-    load_plugin_mcp_servers_with_policy(plugin_root, auth_mode, /*plugin_policy*/ None).await
+    load_plugin_mcp_servers_with_policy(
+        plugin_root,
+        plugin_id,
+        auth_mode,
+        /*plugin_policy*/ None,
+    )
+    .await
 }
 
-/// Loads plugin MCP servers with the effective user policy for an installed plugin.
+/// Loads plugin MCP servers with the effective configuration policy for an installed plugin.
 pub async fn load_configured_plugin_mcp_servers(
     plugin_root: &Path,
     auth_mode: Option<AuthMode>,
@@ -1389,16 +1440,79 @@ pub async fn load_configured_plugin_mcp_servers(
     codex_home: &Path,
 ) -> HashMap<String, McpServerConfig> {
     let configured_plugins = configured_plugins_from_stack(config_layer_stack, codex_home);
-    let plugin_id = plugin_id.as_key();
     let plugin_policy = configured_plugins
-        .get(&plugin_id)
+        .get(&plugin_id.as_key())
         .map(|plugin| &plugin.mcp_servers);
 
-    load_plugin_mcp_servers_with_policy(plugin_root, auth_mode, plugin_policy).await
+    load_plugin_mcp_servers_with_policy(plugin_root, plugin_id, auth_mode, plugin_policy).await
+}
+
+/// Applies user policy without widening the selected plugin's declared restrictions.
+pub fn apply_configured_plugin_mcp_server_policies(
+    policies: &HashMap<String, PluginMcpServerConfig>,
+    servers: &mut HashMap<String, McpServerConfig>,
+) {
+    for (name, server) in servers {
+        if let Some(policy) = policies.get(name) {
+            server.enabled &= policy.enabled && !policy.has_unsupported_ema_auth;
+            if policy.has_unsupported_ema_auth {
+                server.auth = codex_config::McpServerAuth::EmaAuth;
+            }
+            let declared_approval_mode = server.default_tools_approval_mode.unwrap_or_default();
+
+            if let Some(approval_mode) = policy.default_tools_approval_mode {
+                server.default_tools_approval_mode =
+                    Some(declared_approval_mode.restrict_to(approval_mode));
+            }
+            if let Some(enabled_tools) = &policy.enabled_tools {
+                match &mut server.enabled_tools {
+                    Some(declared_tools) => {
+                        declared_tools.retain(|tool| enabled_tools.contains(tool));
+                    }
+                    None => server.enabled_tools = Some(enabled_tools.clone()),
+                }
+            }
+            if let Some(disabled_tools) = &policy.disabled_tools {
+                let declared_tools = server.disabled_tools.get_or_insert_default();
+                for tool in disabled_tools {
+                    if !declared_tools.contains(tool) {
+                        declared_tools.push(tool.clone());
+                    }
+                }
+            }
+            for (tool_name, tool_policy) in &policy.tools {
+                if tool_policy.approval_mode.is_some() || tool_policy.output_token_limit.is_some() {
+                    server.tools.entry(tool_name.clone()).or_default();
+                }
+            }
+            for (tool_name, tool_config) in &mut server.tools {
+                if let Some(approval_mode) = policy
+                    .tools
+                    .get(tool_name)
+                    .and_then(|tool_policy| tool_policy.approval_mode)
+                    .or(policy.default_tools_approval_mode)
+                {
+                    tool_config.approval_mode = Some(
+                        tool_config
+                            .approval_mode
+                            .unwrap_or(declared_approval_mode)
+                            .restrict_to(approval_mode),
+                    );
+                }
+                tool_config.restrict_output_token_limit(
+                    policy
+                        .tools
+                        .get(tool_name)
+                        .and_then(|tool_policy| tool_policy.output_token_limit),
+                );
+            }
+        }
+    }
 }
 
 async fn load_plugin_mcp_servers_with_policy(
     plugin_root: &Path,
+    plugin_id: &PluginId,
     auth_mode: Option<AuthMode>,
     plugin_policy: Option<&HashMap<String, PluginMcpServerConfig>>,
 ) -> HashMap<String, McpServerConfig> {
@@ -1407,7 +1521,7 @@ async fn load_plugin_mcp_servers_with_policy(
         return mcp_servers;
     }
 
-    let mut app_declarations = load_plugin_apps(plugin_root).await;
+    let mut app_declarations = load_plugin_apps(plugin_root, plugin_id).await;
     apply_app_mcp_routing_policy(
         &mut app_declarations,
         &mut mcp_servers,
@@ -1483,6 +1597,10 @@ pub(crate) async fn load_plugin_mcp_servers_from_manifest_with_format(
                 }
             }
         }
+    }
+
+    if manifest_format == PluginManifestFormat::AgentPlugin {
+        agent_plugin_mcp_overlay::apply_codex_env_overlay(plugin_root, &mut mcp_servers).await;
     }
 
     mcp_servers
@@ -1640,6 +1758,15 @@ pub fn materialize_marketplace_plugin_source(
     codex_home: &Path,
     source: &MarketplacePluginSource,
 ) -> Result<MaterializedMarketplacePluginSource, String> {
+    materialize_marketplace_plugin_source_with_mode(codex_home, source, PluginGitMode::Manual)
+}
+
+/// Applies the initiating operation's Git trust policy throughout plugin materialization.
+pub(crate) fn materialize_marketplace_plugin_source_with_mode(
+    codex_home: &Path,
+    source: &MarketplacePluginSource,
+    mode: PluginGitMode,
+) -> Result<MaterializedMarketplacePluginSource, String> {
     match source {
         MarketplacePluginSource::Local { path } => Ok(MaterializedMarketplacePluginSource {
             path: path.clone(),
@@ -1668,11 +1795,13 @@ pub fn materialize_marketplace_plugin_source(
                     )
                 })?;
             clone_git_plugin_source(
+                codex_home,
                 url,
                 ref_name.as_deref(),
                 sha.as_deref(),
                 path.as_deref(),
                 tempdir.path(),
+                mode,
             )?;
             let path = if let Some(path) = path {
                 AbsolutePathBuf::try_from(tempdir.path().join(path)).map_err(|err| {
@@ -1708,12 +1837,18 @@ pub fn materialize_marketplace_plugin_source(
 }
 
 fn clone_git_plugin_source(
+    codex_home: &Path,
     url: &str,
     ref_name: Option<&str>,
     sha: Option<&str>,
     sparse_checkout_path: Option<&str>,
     destination: &Path,
+    mode: PluginGitMode,
 ) -> Result<(), String> {
+    let clone_cwd = match mode {
+        PluginGitMode::Automatic => Some(codex_home),
+        PluginGitMode::Manual => None,
+    };
     if let Some(sparse_checkout_path) = sparse_checkout_path {
         run_git(
             &[
@@ -1724,7 +1859,8 @@ fn clone_git_plugin_source(
                 url,
                 destination.to_string_lossy().as_ref(),
             ],
-            /*cwd*/ None,
+            clone_cwd,
+            mode,
         )?;
         run_git(
             &[
@@ -1735,42 +1871,56 @@ fn clone_git_plugin_source(
                 sparse_checkout_path,
             ],
             Some(destination),
+            mode,
         )?;
     } else {
         run_git(
             &["clone", url, destination.to_string_lossy().as_ref()],
-            /*cwd*/ None,
+            clone_cwd,
+            mode,
         )?;
     }
     if let Some(sha) = sha {
-        run_git(&["checkout", sha], Some(destination))?;
-        let checked_out_sha = run_git_output(&["rev-parse", "HEAD"], Some(destination))?;
+        run_git(&["checkout", sha], Some(destination), mode)?;
+        let checked_out_sha = run_git_output(&["rev-parse", "HEAD"], Some(destination), mode)?;
         if !checked_out_sha.eq_ignore_ascii_case(sha) {
             return Err(format!(
                 "checked out Git SHA {checked_out_sha} does not match requested SHA {sha}"
             ));
         }
     } else if let Some(ref_name) = ref_name {
-        run_git(&["checkout", ref_name], Some(destination))?;
+        run_git(&["checkout", ref_name], Some(destination), mode)?;
     } else if sparse_checkout_path.is_some() {
-        run_git(&["checkout"], Some(destination))?;
+        run_git(&["checkout"], Some(destination), mode)?;
     }
     Ok(())
 }
 
-fn run_git(args: &[&str], cwd: Option<&Path>) -> Result<(), String> {
-    run_git_output(args, cwd).map(drop)
+fn run_git(args: &[&str], cwd: Option<&Path>, mode: PluginGitMode) -> Result<(), String> {
+    run_git_output(args, cwd, mode).map(drop)
 }
 
-fn run_git_output(args: &[&str], cwd: Option<&Path>) -> Result<String, String> {
-    let mut command = Command::new("git");
-    command
-        .args(["-c", codex_git_utils::SAFE_BARE_REPOSITORY_CONFIG])
-        .args(args);
+fn run_git_output(
+    args: &[&str],
+    cwd: Option<&Path>,
+    mode: PluginGitMode,
+) -> Result<String, String> {
+    let mut command = mode.command(Path::new("git"));
+    command.args(args);
     command.env("GIT_TERMINAL_PROMPT", "0");
-    if let Some(cwd) = cwd {
-        command.current_dir(cwd);
-    }
+    let _trusted_repository = if let Some(cwd) = cwd
+        && args.first() == Some(&"clone")
+    {
+        Some(crate::configure_trusted_git_repository(&mut command, cwd)?)
+    } else {
+        if let Some(cwd) = cwd {
+            command.current_dir(cwd);
+            if matches!(mode, PluginGitMode::Manual) {
+                command.env_remove("GIT_DIR");
+            }
+        }
+        None
+    };
 
     let output = command
         .output()

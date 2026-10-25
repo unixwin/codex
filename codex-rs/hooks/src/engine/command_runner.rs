@@ -1,6 +1,12 @@
 use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::ffi::OsString;
+use std::future::Future;
 use std::io::ErrorKind;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::path::Path;
+#[cfg(not(unix))]
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -9,19 +15,27 @@ use std::time::Duration;
 use std::time::Instant;
 
 use async_channel::Sender;
-use codex_protocol::shell_environment::scrub_non_inheritable_env_vars;
+use codex_protocol::shell_environment::is_non_inheritable_env_var;
+#[cfg(unix)]
+use codex_utils_pty::Command;
 #[cfg(windows)]
 use codex_utils_pty::JobObject;
+use futures::future::try_join;
+use serde_json::Value;
 use tokio::io::AsyncWriteExt;
+#[cfg(not(unix))]
 use tokio::process::Command;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 use tracing::Span;
 
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+use super::ClaudeHooksEngine;
 use super::CommandShell;
 use super::ConfiguredHandler;
-use super::ConfiguredHandlerKind;
 use super::HandlerRunResult;
 use super::dispatcher::ParsedHandler;
 use super::dispatcher::hook_event_name_label;
@@ -30,7 +44,6 @@ use super::dispatcher::hook_handler_type_label;
 use super::dispatcher::hook_scope_label;
 use super::dispatcher::hook_source_label;
 use super::dispatcher::scope_for_event;
-use crate::output_spill::AdditionalContext;
 use crate::output_spill::HookOutputSpiller;
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::HookCompletedEvent;
@@ -43,7 +56,9 @@ const MAX_CONCURRENT_ASYNC_HOOKS: usize = 8;
 /// Owns command execution and bounded asynchronous work for one session.
 #[derive(Clone)]
 pub(crate) struct CommandHookRuntime {
+    pub(crate) environment_executor: Option<Arc<dyn crate::HookEnvironmentExecutor>>,
     shell: CommandShell,
+    environment: Arc<Vec<(OsString, OsString)>>,
     result_sender: Sender<HookCompletedEvent>,
     state: Arc<Mutex<CommandHookRuntimeState>>,
     output_spiller: HookOutputSpiller,
@@ -66,11 +81,14 @@ impl Default for CommandHookRuntimeState {
 impl CommandHookRuntime {
     pub(crate) fn new(
         shell: CommandShell,
+        environment: Arc<Vec<(OsString, OsString)>>,
         thread_id: ThreadId,
         result_sender: Sender<HookCompletedEvent>,
     ) -> Self {
         Self {
+            environment_executor: None,
             shell,
+            environment,
             result_sender,
             state: Arc::new(Mutex::new(CommandHookRuntimeState::default())),
             output_spiller: HookOutputSpiller::new(thread_id),
@@ -85,7 +103,9 @@ impl CommandHookRuntime {
 
     pub(crate) fn reconfigured(&self, shell: CommandShell) -> Self {
         Self {
+            environment_executor: self.environment_executor.clone(),
             shell,
+            environment: Arc::clone(&self.environment),
             result_sender: self.result_sender.clone(),
             state: Arc::clone(&self.state),
             output_spiller: self.output_spiller.clone(),
@@ -98,30 +118,28 @@ impl CommandHookRuntime {
 
     pub(crate) fn schedule_async_hook<T: 'static>(
         &self,
+        engine: ClaudeHooksEngine,
         handler: ConfiguredHandler,
-        input_json: String,
+        event_input: Value,
         cwd: std::path::PathBuf,
         turn_id: Option<String>,
         parse: fn(&ConfiguredHandler, HandlerRunResult, Option<String>) -> ParsedHandler<T>,
     ) {
-        let mut state = self.lock_state();
-        if self.result_sender.is_closed() || state.concurrency_limit.is_closed() {
+        if self.result_sender.is_closed() {
             return;
         }
 
-        while state.tasks.try_join_next().is_some() {}
         let result_sender = self.result_sender.clone();
-        let concurrency_limit = Arc::clone(&state.concurrency_limit);
         let runtime = self.clone();
-        state.tasks.spawn(async move {
-            let Ok(_permit) = concurrency_limit.acquire_owned().await else {
-                return;
-            };
-            let result = match &handler.kind {
-                ConfiguredHandlerKind::Command { command, env, .. } => {
-                    run_command(&runtime, &handler, command, env, &input_json, &cwd).await
-                }
-            };
+        self.schedule_async_task(async move {
+            let result = super::dispatcher::execute_handler(
+                &engine,
+                &handler,
+                &event_input,
+                &cwd,
+                /*metadata*/ None,
+            )
+            .await;
             let mut hook_result = parse(&handler, result, turn_id).completed;
             let mut entries = Vec::new();
             let mut warnings = Vec::new();
@@ -129,21 +147,17 @@ impl CommandHookRuntime {
             for entry in std::mem::take(&mut hook_result.run.entries) {
                 match entry.kind {
                     HookOutputEntryKind::Context => {
-                        if let Some(text) = runtime
+                        let text = runtime
                             .output_spiller
-                            .maybe_spill_additional_contexts(vec![AdditionalContext {
-                                text: entry.text,
-                                limit: handler.additional_context_limit,
-                            }])
-                            .await
-                            .into_iter()
-                            .next()
-                        {
-                            entries.push(HookOutputEntry {
-                                kind: HookOutputEntryKind::Context,
-                                text,
-                            });
-                        }
+                            .maybe_spill_text_with_limit(
+                                entry.text,
+                                handler.additional_context_limit,
+                            )
+                            .await;
+                        entries.push(HookOutputEntry {
+                            kind: HookOutputEntryKind::Context,
+                            text,
+                        });
                     }
                     HookOutputEntryKind::Warning => warnings.push(entry),
                     HookOutputEntryKind::Error => entries.push(entry),
@@ -154,6 +168,22 @@ impl CommandHookRuntime {
             entries.extend(warnings);
             hook_result.run.entries = entries;
             let _ = result_sender.try_send(hook_result);
+        });
+    }
+
+    pub(crate) fn schedule_async_task(&self, task: impl Future<Output = ()> + Send + 'static) {
+        let mut state = self.lock_state();
+        if state.concurrency_limit.is_closed() {
+            return;
+        }
+
+        while state.tasks.try_join_next().is_some() {}
+        let concurrency_limit = Arc::clone(&state.concurrency_limit);
+        state.tasks.spawn(async move {
+            let Ok(_permit) = concurrency_limit.acquire_owned().await else {
+                return;
+            };
+            task.await;
         });
     }
 
@@ -186,38 +216,74 @@ impl CommandHookRuntime {
 pub(crate) async fn run_command(
     runtime: &CommandHookRuntime,
     handler: &ConfiguredHandler,
-    command: &str,
+    command_line: &str,
     env: &HashMap<String, String>,
     input_json: &str,
     cwd: &Path,
 ) -> HandlerRunResult {
     let started_at = chrono::Utc::now().timestamp();
     let started = Instant::now();
+    let timeout_started = tokio::time::Instant::now();
+    let duration = Duration::from_secs(handler.timeout_sec);
+    if let Some(trust) = &handler.plugin_trust {
+        let error = match timeout(duration, trust.verify()).await {
+            Ok(Ok(())) => None,
+            Ok(Err(err)) => Some(err.to_string()),
+            Err(_) => Some(format!("hook timed out after {}s", handler.timeout_sec)),
+        };
+        if let Some(error) = error {
+            return finish_command_run(
+                started_at,
+                started,
+                CommandRunCompletion {
+                    exit_code: None,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    error: Some(error),
+                    outcome: "trust_error",
+                },
+            );
+        }
+    }
 
-    let mut command = build_command(&runtime.shell, command, env);
-    command
-        .current_dir(cwd)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-
-    #[cfg(unix)]
-    command.process_group(0);
-
-    #[cfg(windows)]
-    let mut process_tree_job = JobObject::create().ok();
-    #[cfg(windows)]
-    let child = match process_tree_job.as_ref() {
-        Some(job) => match job.spawn_contained(&mut command) {
-            Ok(child) => Ok(child),
-            Err(_) => {
-                process_tree_job = None;
-                command.creation_flags(0);
-                command.spawn()
+    if let super::HandlerSourcePath::Environment { environment_id, .. } = &handler.source_path {
+        let result = match &runtime.environment_executor {
+            Some(executor) => {
+                executor
+                    .execute(
+                        environment_id,
+                        command_line,
+                        env,
+                        input_json,
+                        Duration::from_secs(handler.timeout_sec),
+                    )
+                    .await
             }
-        },
-        None => command.spawn(),
+            None => Err(anyhow::anyhow!("environment hook executor is unavailable")),
+        };
+        let (exit_code, stdout, stderr, error) = match result {
+            Ok(output) => (Some(output.exit_code), output.stdout, output.stderr, None),
+            Err(error) => (None, String::new(), String::new(), Some(error.to_string())),
+        };
+        return HandlerRunResult {
+            context_metadata: codex_protocol::models::ContentItemMetadata::command_hook(),
+            started_at,
+            completed_at: chrono::Utc::now().timestamp(),
+            duration_ms: started.elapsed().as_millis().try_into().unwrap_or(i64::MAX),
+            exit_code,
+            stdout,
+            stderr,
+            error,
+        };
+    }
+
+    let mut command = build_command(&runtime.shell, command_line, &runtime.environment, env);
+    command.current_dir(cwd);
+
+    #[cfg(windows)]
+    let (child, process_tree_job) = match JobObject::spawn_background(&mut command) {
+        Ok((child, job)) => (Ok(child), job),
+        Err(error) => (Err(error), None),
     };
     #[cfg(not(windows))]
     let child = command.spawn();
@@ -245,27 +311,32 @@ pub(crate) async fn run_command(
         job: process_tree_job,
     };
 
-    if let Some(mut stdin) = child.stdin.take()
-        && let Err(err) = stdin.write_all(input_json.as_bytes()).await
-        && err.kind() != ErrorKind::BrokenPipe
-    {
-        let _ = child.kill().await;
-        return finish_command_run(
-            started_at,
-            started,
-            CommandRunCompletion {
-                exit_code: None,
-                stdout: String::new(),
-                stderr: String::new(),
-                error: Some(format!("failed to write hook stdin: {err}")),
-                outcome: "stdin_error",
-            },
-        );
-    }
+    let stdin = child.stdin.take();
+    let write_stdin = async {
+        if let Some(mut stdin) = stdin
+            && let Err(err) = stdin.write_all(input_json.as_bytes()).await
+            && err.kind() != ErrorKind::BrokenPipe
+        {
+            return Err(("stdin_error", format!("failed to write hook stdin: {err}")));
+        }
+        Ok(())
+    };
+    let wait_with_output = async {
+        child
+            .wait_with_output()
+            .await
+            .map_err(|err| ("wait_error", err.to_string()))
+    };
 
-    let timeout_duration = Duration::from_secs(handler.timeout_sec);
-    match timeout(timeout_duration, child.wait_with_output()).await {
-        Ok(Ok(output)) => {
+    // Drain output while sending input so neither pipe can block the other, and
+    // include stdin writes in the deadline even when the hook never reads them.
+    match timeout(
+        duration.saturating_sub(timeout_started.elapsed()),
+        try_join(write_stdin, wait_with_output),
+    )
+    .await
+    {
+        Ok(Ok(((), output))) => {
             // Successfully completed hooks may intentionally leave detached helpers running.
             #[cfg(windows)]
             if let Some(job) = process_tree_guard.job.as_ref() {
@@ -284,15 +355,15 @@ pub(crate) async fn run_command(
                 },
             )
         }
-        Ok(Err(err)) => finish_command_run(
+        Ok(Err((outcome, error))) => finish_command_run(
             started_at,
             started,
             CommandRunCompletion {
                 exit_code: None,
                 stdout: String::new(),
                 stderr: String::new(),
-                error: Some(err.to_string()),
-                outcome: "wait_error",
+                error: Some(error),
+                outcome,
             },
         ),
         Err(_) => finish_command_run(
@@ -337,6 +408,7 @@ impl Drop for ProcessTreeGuard {
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
+                    .creation_flags(CREATE_NO_WINDOW)
                     .spawn();
             }
         }
@@ -358,6 +430,7 @@ fn finish_command_run(
 ) -> HandlerRunResult {
     Span::current().record("hook.command_outcome", completion.outcome);
     HandlerRunResult {
+        context_metadata: codex_protocol::models::ContentItemMetadata::command_hook(),
         started_at,
         completed_at: chrono::Utc::now().timestamp(),
         duration_ms: started.elapsed().as_millis().try_into().unwrap_or(i64::MAX),
@@ -371,53 +444,81 @@ fn finish_command_run(
 fn build_command(
     shell: &CommandShell,
     command_line: &str,
+    environment: &[(OsString, OsString)],
     env: &HashMap<String, String>,
 ) -> Command {
     let mut command = if shell.program.is_empty() {
-        default_shell_command()
+        Command::new(default_shell_program(environment))
     } else {
         Command::new(&shell.program)
     };
     if shell.program.is_empty() {
         #[cfg(windows)]
-        command.raw_arg(format!(r#""{command_line}""#));
-
+        command.arg("/C");
         #[cfg(not(windows))]
-        command.arg(command_line);
+        command.arg("-lc");
     } else {
         command.args(&shell.args);
-
-        #[cfg(windows)]
-        if shell.args.iter().any(|arg| arg.eq_ignore_ascii_case("/c")) {
-            command.raw_arg(format!(r#""{command_line}""#));
-        } else {
-            command.arg(command_line);
-        }
-
-        #[cfg(not(windows))]
+    }
+    #[cfg(windows)]
+    if shell.program.is_empty() || shell.args.iter().any(|arg| arg.eq_ignore_ascii_case("/c")) {
+        command.raw_arg(format!(r#""{command_line}""#));
+    } else {
         command.arg(command_line);
     }
-    command.envs(env);
-    scrub_non_inheritable_env_vars(command.as_std_mut());
+    #[cfg(not(windows))]
+    command.arg(command_line);
+
+    #[cfg(unix)]
+    command.process_mode(codex_utils_pty::ProcessMode::NewSession);
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
+    #[cfg(not(unix))]
+    command
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    // Both launchers start with an empty environment. Replay the session snapshot
+    // before hook overrides, filtering restricted names from both sources.
+    command.envs(
+        environment
+            .iter()
+            .map(|(key, value)| (key.as_os_str(), value.as_os_str()))
+            .chain(
+                env.iter()
+                    .map(|(key, value)| (OsStr::new(key), OsStr::new(value))),
+            )
+            .filter(|(key, _)| !key.to_str().is_some_and(is_non_inheritable_env_var)),
+    );
     command
 }
 
-fn default_shell_command() -> Command {
+fn default_shell_program(environment: &[(OsString, OsString)]) -> OsString {
     #[cfg(windows)]
-    {
-        let comspec = std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string());
-        let mut command = Command::new(comspec);
-        command.arg("/C");
-        command
-    }
+    let (environment_variable, fallback_program) = ("COMSPEC", "cmd.exe");
 
     #[cfg(not(windows))]
-    {
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
-        let mut command = Command::new(shell);
-        command.arg("-lc");
-        command
-    }
+    let (environment_variable, fallback_program) = ("SHELL", "/bin/sh");
+
+    environment
+        .iter()
+        .find(|(key, _)| {
+            #[cfg(windows)]
+            {
+                key.to_str()
+                    .is_some_and(|key| key.eq_ignore_ascii_case(environment_variable))
+            }
+
+            #[cfg(not(windows))]
+            {
+                key == OsStr::new(environment_variable)
+            }
+        })
+        .map(|(_, value)| value.clone())
+        .unwrap_or_else(|| OsString::from(fallback_program))
 }
 
 #[cfg(test)]

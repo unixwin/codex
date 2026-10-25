@@ -3,6 +3,8 @@ use crate::context::AvailablePluginsInstructions;
 #[cfg(test)]
 use crate::context::ContextualUserFragment;
 use crate::plugins::PluginCapabilitySummary;
+#[cfg(test)]
+use codex_protocol_test_support::ContentItemTestExt;
 use codex_utils_string::take_bytes_at_char_boundary;
 
 const MAX_EXPLICIT_PLUGIN_INSTRUCTIONS_BYTES: usize = 4 * 1024;
@@ -11,7 +13,7 @@ const TRUNCATED_PLUGIN_INSTRUCTIONS_SUFFIX: &str =
 
 #[cfg(test)]
 pub(crate) fn render_plugins_section(plugins: &[PluginCapabilitySummary]) -> Option<String> {
-    (!plugins.is_empty()).then(|| AvailablePluginsInstructions.render())
+    (!plugins.is_empty()).then(|| AvailablePluginsInstructions.render().expect_text())
 }
 
 pub(crate) fn render_explicit_plugin_instructions(
@@ -24,6 +26,17 @@ pub(crate) fn render_explicit_plugin_instructions(
         plugin.display_name
     )];
 
+    if !available_apps.is_empty() {
+        lines.push(
+            concat!(
+                "- For the user request that explicitly selected this plugin, and only for that ",
+                "request, if `tool_search` is available and an app from this plugin may help, ",
+                "search for its tools before falling back to unrelated or built-in tools."
+            )
+            .to_string(),
+        );
+    }
+
     if plugin.has_skills {
         let skill_namespace = plugin
             .plugin_namespace
@@ -34,23 +47,23 @@ pub(crate) fn render_explicit_plugin_instructions(
         ));
     }
 
-    if !available_mcp_servers.is_empty() {
-        lines.push(format!(
-            "- MCP servers from this plugin available in this session: {}.",
-            available_mcp_servers
-                .iter()
-                .map(|server| format!("`{server}`"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
-    }
-
     if !available_apps.is_empty() {
         lines.push(format!(
             "- Apps from this plugin available in this session: {}.",
             available_apps
                 .iter()
                 .map(|app| format!("`{app}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+
+    if !available_mcp_servers.is_empty() {
+        lines.push(format!(
+            "- MCP servers from this plugin available in this session: {}.",
+            available_mcp_servers
+                .iter()
+                .map(|server| format!("`{server}`"))
                 .collect::<Vec<_>>()
                 .join(", ")
         ));

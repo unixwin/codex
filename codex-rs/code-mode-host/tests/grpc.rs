@@ -21,23 +21,41 @@ use codex_code_mode::ToolDefinition;
 use codex_code_mode::ToolInvocationFuture;
 use codex_code_mode::WaitOutcome;
 use codex_code_mode::WaitRequest;
+#[cfg(unix)]
+use codex_code_mode_host::GrpcCodeModeHost;
 use codex_code_mode_protocol::grpc;
 use codex_code_mode_protocol::grpc::code_mode_host_client::CodeModeHostClient;
+#[cfg(unix)]
+use codex_code_mode_protocol::grpc::code_mode_host_server::CodeModeHostServer;
 use codex_protocol::ToolName;
 use futures::FutureExt;
 use pretty_assertions::assert_eq;
 use serde_json::json;
+#[cfg(unix)]
+use tokio::net::UnixListener;
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
+#[cfg(unix)]
+use tokio_stream::wrappers::UnixListenerStream;
 use tokio_util::sync::CancellationToken;
 use tonic::Code;
+#[cfg(unix)]
+use tonic::transport::Server;
 
+#[path = "grpc/admission_tests.rs"]
+mod admission_tests;
 #[path = "support/host.rs"]
 mod host;
+#[path = "grpc/image_cancellation_tests.rs"]
+mod image_cancellation_tests;
 #[path = "support/large_tool_delegate.rs"]
 mod large_tool_delegate;
+#[path = "grpc/network_policy_tests.rs"]
+mod network_policy_tests;
 #[path = "support/recording_delegate.rs"]
 mod recording_delegate;
+#[path = "grpc/session_recovery_tests.rs"]
+mod session_recovery_tests;
 
 use host::HostHarness;
 use large_tool_delegate::LargeToolResultDelegate;
@@ -112,16 +130,23 @@ fn tool(name: &str) -> ToolDefinition {
         description: String::new(),
         kind: CodeModeToolKind::Function,
         input_schema: None,
+        input_schema_max_bytes: None,
         output_schema: None,
     }
 }
 
-fn text_response(cell: &str, value: &str) -> RuntimeResponse {
+fn text_response(
+    cell: &str,
+    value: &str,
+    code_mode_host_duration: Option<Duration>,
+) -> RuntimeResponse {
     RuntimeResponse::Result {
+        code_mode_host_duration,
         cell_id: cell_id(cell),
         content_items: vec![FunctionCallOutputContentItem::InputText {
             text: value.to_string(),
         }],
+        result_buffered_for: Duration::ZERO,
         error_text: None,
     }
 }
@@ -129,10 +154,11 @@ fn text_response(cell: &str, value: &str) -> RuntimeResponse {
 async fn execute(
     session: &Arc<dyn CodeModeSession>,
     request: ExecuteRequest,
+    delegate: Arc<dyn CodeModeSessionDelegate>,
 ) -> Result<RuntimeResponse> {
     timeout(TEST_TIMEOUT, async {
         session
-            .execute(request)
+            .execute(request, delegate.clone(), /*preempt*/ None)
             .await
             .map_err(anyhow::Error::msg)?
             .initial_response()
@@ -149,7 +175,7 @@ async fn start_active_wait(
 ) -> Result<tokio::task::JoinHandle<std::result::Result<WaitOutcome, String>>> {
     let (admitted_tx, admitted_rx) = tokio::sync::oneshot::channel();
     let wait = tokio::spawn(async move {
-        let mut wait = session.wait(request);
+        let mut wait = session.wait(request, /*preempt*/ None);
         match wait.as_mut().now_or_never() {
             Some(result) => result,
             None => {
@@ -166,21 +192,51 @@ async fn start_active_wait(
 }
 
 #[tokio::test]
+async fn grpc_endpoints_reject_credentials_without_disclosing_them() {
+    for endpoint in [
+        "http://alice:secret@host.example",
+        "https://alice:secret@host.example",
+        "https://alice@host.example",
+        "https://:secret@host.example",
+    ] {
+        let provider = GrpcCodeModeSessionProvider::new(endpoint);
+        let error = provider
+            .create_session()
+            .await
+            .err()
+            .expect("gRPC credentials should be rejected");
+
+        assert!(error.contains("must not include credentials"));
+        assert!(!error.contains("alice"));
+        assert!(!error.contains("secret"));
+    }
+}
+
+#[tokio::test]
 async fn tcp_session_persists_values_and_forwards_tools_notifications_and_closure() -> Result<()> {
     let host = HostHarness::start("grpc://127.0.0.1:0").await?;
     assert!(host.endpoint.starts_with("http://127.0.0.1:"));
     let provider = GrpcCodeModeSessionProvider::new(host.endpoint);
     let delegate = Arc::new(RecordingDelegate::default());
+    let first_delegate = Arc::new(RecordingDelegate::default());
     let session = provider
-        .create_session(delegate.clone())
+        .create_session()
         .await
         .map_err(anyhow::Error::msg)?;
 
+    let actual = execute(
+        &session,
+        request(r#"store("key", "persisted");"#),
+        first_delegate.clone(),
+    )
+    .await?;
     assert_eq!(
-        execute(&session, request(r#"store("key", "persisted");"#)).await?,
+        actual,
         RuntimeResponse::Result {
+            code_mode_host_duration: actual.code_mode_host_duration(),
             cell_id: cell_id("1"),
             content_items: Vec::new(),
+            result_buffered_for: Duration::ZERO,
             error_text: None,
         }
     );
@@ -190,9 +246,10 @@ async fn tcp_session_persists_values_and_forwards_tools_notifications_and_closur
     );
     callback.tool_call_id = "call-2".to_string();
     callback.enabled_tools = vec![tool("echo")];
+    let actual = execute(&session, callback, delegate.clone()).await?;
     assert_eq!(
-        execute(&session, callback).await?,
-        text_response("2", "output")
+        actual,
+        text_response("2", "output", actual.code_mode_host_duration())
     );
     timeout(TEST_TIMEOUT, delegate.notification_delivered.notified())
         .await
@@ -224,8 +281,91 @@ async fn tcp_session_persists_values_and_forwards_tools_notifications_and_closur
             .closed_cells
             .lock()
             .unwrap_or_else(PoisonError::into_inner),
-        vec![cell_id("1"), cell_id("2")]
+        vec![cell_id("2")]
     );
+    assert_eq!(
+        *first_delegate
+            .closed_cells
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner),
+        vec![cell_id("1")]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn grpc_early_yield_preserves_cell_and_later_waits() -> Result<()> {
+    let host = HostHarness::start("grpc://127.0.0.1:0").await?;
+    let session = GrpcCodeModeSessionProvider::new(host.endpoint)
+        .create_session()
+        .await
+        .map_err(anyhow::Error::msg)?;
+    let delegate = Arc::new(LargeToolResultDelegate {
+        started: Semaphore::new(0),
+        release: Semaphore::new(0),
+    });
+    let mut execute = request(r#"await tools.large({}); text("done");"#);
+    execute.enabled_tools = vec![tool("large")];
+    execute.yield_time_ms = Some(60_000);
+    let signal = CancellationToken::new();
+    signal.cancel();
+    let cell = session
+        .execute(execute, delegate.clone(), Some(signal))
+        .await
+        .map_err(anyhow::Error::msg)?;
+    let cell_id = cell.cell_id.clone();
+    let response = timeout(TEST_TIMEOUT, cell.initial_response())
+        .await?
+        .map_err(anyhow::Error::msg)?;
+    assert!(matches!(response, RuntimeResponse::Yielded { .. }));
+    timeout(TEST_TIMEOUT, delegate.started.acquire())
+        .await??
+        .forget();
+
+    let wait_signal = CancellationToken::new();
+    let mut wait = session.wait(
+        WaitRequest {
+            cell_id: cell_id.clone(),
+            yield_time_ms: 60_000,
+        },
+        Some(wait_signal.clone()),
+    );
+    assert!(wait.as_mut().now_or_never().is_none());
+    wait_signal.cancel();
+    let response = timeout(TEST_TIMEOUT, wait)
+        .await?
+        .map_err(anyhow::Error::msg)?;
+    assert!(matches!(
+        response,
+        WaitOutcome::LiveCell(RuntimeResponse::Yielded { .. })
+    ));
+
+    delegate.release.add_permits(1);
+    let response = timeout(
+        TEST_TIMEOUT,
+        session.wait(
+            WaitRequest {
+                cell_id: cell_id.clone(),
+                yield_time_ms: 60_000,
+            },
+            /*preempt*/ None,
+        ),
+    )
+    .await?
+    .map_err(anyhow::Error::msg)?;
+    assert_eq!(
+        response,
+        WaitOutcome::LiveCell(RuntimeResponse::Result {
+            code_mode_host_duration: response.code_mode_host_duration(),
+            cell_id,
+            content_items: vec![FunctionCallOutputContentItem::InputText {
+                text: "done".to_string(),
+            }],
+            result_buffered_for: response.result_buffered_for().unwrap(),
+            error_text: None,
+        })
+    );
+    session.shutdown().await.map_err(anyhow::Error::msg)?;
     Ok(())
 }
 
@@ -234,22 +374,32 @@ async fn shutdown_immediately_rejects_new_operations() -> Result<()> {
     let host = HostHarness::start("grpc://127.0.0.1:0").await?;
     let provider = GrpcCodeModeSessionProvider::new(host.endpoint);
     let session = provider
-        .create_session(Arc::new(NoopCodeModeSessionDelegate))
+        .create_session()
         .await
         .map_err(anyhow::Error::msg)?;
 
     let shutdown = session.shutdown();
     let expected = "code mode session is shutting down".to_string();
     assert_eq!(
-        session.execute(request("text('too late');")).await.err(),
+        session
+            .execute(
+                request("text('too late');"),
+                Arc::new(NoopCodeModeSessionDelegate),
+                /*preempt*/ None,
+            )
+            .await
+            .err(),
         Some(expected.clone())
     );
     assert_eq!(
         session
-            .wait(WaitRequest {
-                cell_id: cell_id("missing"),
-                yield_time_ms: 1,
-            })
+            .wait(
+                WaitRequest {
+                    cell_id: cell_id("missing"),
+                    yield_time_ms: 1,
+                },
+                /*preempt*/ None,
+            )
             .await,
         Err(expected.clone())
     );
@@ -265,13 +415,18 @@ async fn cancelling_execution_before_admission_keeps_the_session_usable() -> Res
     let provider = GrpcCodeModeSessionProvider::new(host.endpoint);
     let delegate = Arc::new(RecordingDelegate::default());
     let session = provider
-        .create_session(delegate.clone())
+        .create_session()
         .await
         .map_err(anyhow::Error::msg)?;
     let mut pending = request("await new Promise(() => {});");
     pending.yield_time_ms = Some(/*value*/ 1);
 
-    assert!(session.execute(pending).now_or_never().is_none());
+    assert!(
+        session
+            .execute(pending, delegate.clone(), /*preempt*/ None)
+            .now_or_never()
+            .is_none()
+    );
 
     let abandoned_cell = cell_id("1");
     timeout(TEST_TIMEOUT, async {
@@ -293,10 +448,13 @@ async fn cancelling_execution_before_admission_keeps_the_session_usable() -> Res
     timeout(TEST_TIMEOUT, async {
         loop {
             match session
-                .wait(WaitRequest {
-                    cell_id: abandoned_cell.clone(),
-                    yield_time_ms: 1,
-                })
+                .wait(
+                    WaitRequest {
+                        cell_id: abandoned_cell.clone(),
+                        yield_time_ms: 1,
+                    },
+                    /*preempt*/ None,
+                )
                 .await
             {
                 Ok(WaitOutcome::MissingCell(_))
@@ -315,9 +473,15 @@ async fn cancelling_execution_before_admission_keeps_the_session_usable() -> Res
     .await
     .context("cancelled execution leaked its remote cell")??;
 
+    let actual = execute(
+        &session,
+        request(r#"text("still alive");"#),
+        delegate.clone(),
+    )
+    .await?;
     assert_eq!(
-        execute(&session, request(r#"text("still alive");"#)).await?,
-        text_response("2", "still alive")
+        actual,
+        text_response("2", "still alive", actual.code_mode_host_duration())
     );
     session.shutdown().await.map_err(anyhow::Error::msg)?;
     Ok(())
@@ -330,21 +494,27 @@ async fn dropping_a_started_cell_off_runtime_terminates_its_buffered_remote_exec
     let provider = GrpcCodeModeSessionProvider::new(host.endpoint);
     let delegate = Arc::new(RecordingDelegate::default());
     let session = provider
-        .create_session(delegate.clone())
+        .create_session()
         .await
         .map_err(anyhow::Error::msg)?;
     let mut pending = request("await new Promise(() => {});");
     pending.yield_time_ms = Some(/*value*/ 1);
-    let started = session.execute(pending).await.map_err(anyhow::Error::msg)?;
+    let started = session
+        .execute(pending, delegate.clone(), /*preempt*/ None)
+        .await
+        .map_err(anyhow::Error::msg)?;
     let abandoned_cell = started.cell_id.clone();
 
     timeout(TEST_TIMEOUT, async {
         loop {
             match session
-                .wait(WaitRequest {
-                    cell_id: abandoned_cell.clone(),
-                    yield_time_ms: 1,
-                })
+                .wait(
+                    WaitRequest {
+                        cell_id: abandoned_cell.clone(),
+                        yield_time_ms: 1,
+                    },
+                    /*preempt*/ None,
+                )
                 .await
             {
                 Ok(WaitOutcome::LiveCell(RuntimeResponse::Yielded { .. })) => break Ok(()),
@@ -366,10 +536,13 @@ async fn dropping_a_started_cell_off_runtime_terminates_its_buffered_remote_exec
     timeout(TEST_TIMEOUT, async {
         loop {
             match session
-                .wait(WaitRequest {
-                    cell_id: abandoned_cell.clone(),
-                    yield_time_ms: 1,
-                })
+                .wait(
+                    WaitRequest {
+                        cell_id: abandoned_cell.clone(),
+                        yield_time_ms: 1,
+                    },
+                    /*preempt*/ None,
+                )
                 .await
             {
                 Ok(WaitOutcome::MissingCell(_))
@@ -396,9 +569,15 @@ async fn dropping_a_started_cell_off_runtime_terminates_its_buffered_remote_exec
             .contains(&abandoned_cell)
     );
 
+    let actual = execute(
+        &session,
+        request(r#"text("still alive");"#),
+        delegate.clone(),
+    )
+    .await?;
     assert_eq!(
-        execute(&session, request(r#"text("still alive");"#)).await?,
-        text_response("2", "still alive")
+        actual,
+        text_response("2", "still alive", actual.code_mode_host_duration())
     );
     session.shutdown().await.map_err(anyhow::Error::msg)?;
     Ok(())
@@ -410,12 +589,15 @@ async fn dropping_an_initial_response_terminates_its_pending_remote_execution() 
     let provider = GrpcCodeModeSessionProvider::new(host.endpoint);
     let delegate = Arc::new(RecordingDelegate::default());
     let session = provider
-        .create_session(delegate.clone())
+        .create_session()
         .await
         .map_err(anyhow::Error::msg)?;
     let mut pending = request("await new Promise(() => {});");
     pending.yield_time_ms = Some(/*value*/ 60_000);
-    let started = session.execute(pending).await.map_err(anyhow::Error::msg)?;
+    let started = session
+        .execute(pending, delegate.clone(), /*preempt*/ None)
+        .await
+        .map_err(anyhow::Error::msg)?;
     let abandoned_cell = started.cell_id.clone();
     let initial_response = tokio::spawn(started.initial_response());
     tokio::task::yield_now().await;
@@ -438,9 +620,15 @@ async fn dropping_an_initial_response_terminates_its_pending_remote_execution() 
     .await
     .context("dropping an initial response did not terminate its pending remote execution")?;
 
+    let actual = execute(
+        &session,
+        request(r#"text("still alive");"#),
+        delegate.clone(),
+    )
+    .await?;
     assert_eq!(
-        execute(&session, request(r#"text("still alive");"#)).await?,
-        text_response("2", "still alive")
+        actual,
+        text_response("2", "still alive", actual.code_mode_host_duration())
     );
     session.shutdown().await.map_err(anyhow::Error::msg)?;
     Ok(())
@@ -451,7 +639,7 @@ async fn synchronous_delegate_panics_do_not_orphan_callbacks_or_close_the_sessio
     let host = HostHarness::start("grpc://127.0.0.1:0").await?;
     let provider = GrpcCodeModeSessionProvider::new(host.endpoint);
     let session = provider
-        .create_session(Arc::new(PanickingDelegate))
+        .create_session()
         .await
         .map_err(anyhow::Error::msg)?;
 
@@ -459,22 +647,35 @@ async fn synchronous_delegate_panics_do_not_orphan_callbacks_or_close_the_sessio
         r#"try { await tools.echo({}); text("unexpected"); } catch (_) { text("tool recovered"); }"#,
     );
     tool_panic.enabled_tools = vec![tool("echo")];
+    let actual = execute(&session, tool_panic, Arc::new(PanickingDelegate)).await?;
     assert_eq!(
-        execute(&session, tool_panic).await?,
-        text_response("1", "tool recovered")
+        actual,
+        text_response("1", "tool recovered", actual.code_mode_host_duration())
     );
 
+    let actual = execute(
+        &session,
+        request(r#"notify("panic"); text("notification recovered");"#),
+        Arc::new(PanickingDelegate),
+    )
+    .await?;
     assert_eq!(
-        execute(
-            &session,
-            request(r#"notify("panic"); text("notification recovered");"#),
+        actual,
+        text_response(
+            "2",
+            "notification recovered",
+            actual.code_mode_host_duration()
         )
-        .await?,
-        text_response("2", "notification recovered")
     );
+    let actual = execute(
+        &session,
+        request(r#"text("still alive");"#),
+        Arc::new(PanickingDelegate),
+    )
+    .await?;
     assert_eq!(
-        execute(&session, request(r#"text("still alive");"#)).await?,
-        text_response("3", "still alive")
+        actual,
+        text_response("3", "still alive", actual.code_mode_host_duration())
     );
 
     session.shutdown().await.map_err(anyhow::Error::msg)?;
@@ -486,20 +687,27 @@ async fn tool_delegate_self_cancellation_returns_an_error_without_hanging() -> R
     let host = HostHarness::start("grpc://127.0.0.1:0").await?;
     let provider = GrpcCodeModeSessionProvider::new(host.endpoint);
     let session = provider
-        .create_session(Arc::new(SelfCancellingToolDelegate))
+        .create_session()
         .await
         .map_err(anyhow::Error::msg)?;
 
     let mut callback =
         request(r#"try { await tools.echo({}); } catch (_) { text("tool recovered"); }"#);
     callback.enabled_tools = vec![tool("echo")];
+    let actual = execute(&session, callback, Arc::new(SelfCancellingToolDelegate)).await?;
     assert_eq!(
-        execute(&session, callback).await?,
-        text_response("1", "tool recovered")
+        actual,
+        text_response("1", "tool recovered", actual.code_mode_host_duration())
     );
+    let actual = execute(
+        &session,
+        request(r#"text("still alive");"#),
+        Arc::new(SelfCancellingToolDelegate),
+    )
+    .await?;
     assert_eq!(
-        execute(&session, request(r#"text("still alive");"#)).await?,
-        text_response("2", "still alive")
+        actual,
+        text_response("2", "still alive", actual.code_mode_host_duration())
     );
 
     session.shutdown().await.map_err(anyhow::Error::msg)?;
@@ -511,19 +719,28 @@ async fn concurrent_wait_rejects_without_displacing_the_active_observer() -> Res
     let host = HostHarness::start("grpc://127.0.0.1:0").await?;
     let provider = GrpcCodeModeSessionProvider::new(host.endpoint);
     let session = provider
-        .create_session(Arc::new(NoopCodeModeSessionDelegate))
+        .create_session()
         .await
         .map_err(anyhow::Error::msg)?;
     let mut pending = request("await new Promise(() => {});");
     pending.yield_time_ms = Some(/*value*/ 1);
-    let started = session.execute(pending).await.map_err(anyhow::Error::msg)?;
+    let started = session
+        .execute(
+            pending,
+            Arc::new(NoopCodeModeSessionDelegate),
+            /*preempt*/ None,
+        )
+        .await
+        .map_err(anyhow::Error::msg)?;
     let running_cell = started.cell_id.clone();
+    let actual = started
+        .initial_response()
+        .await
+        .map_err(anyhow::Error::msg)?;
     assert_eq!(
-        started
-            .initial_response()
-            .await
-            .map_err(anyhow::Error::msg)?,
+        actual,
         RuntimeResponse::Yielded {
+            code_mode_host_duration: actual.code_mode_host_duration(),
             cell_id: running_cell.clone(),
             content_items: Vec::new(),
         }
@@ -541,10 +758,13 @@ async fn concurrent_wait_rejects_without_displacing_the_active_observer() -> Res
     assert_eq!(
         timeout(
             Duration::from_secs(/*secs*/ 1),
-            session.wait(WaitRequest {
-                cell_id: running_cell.clone(),
-                yield_time_ms: 60_000,
-            }),
+            session.wait(
+                WaitRequest {
+                    cell_id: running_cell.clone(),
+                    yield_time_ms: 60_000,
+                },
+                /*preempt*/ None,
+            ),
         )
         .await
         .context("concurrent wait did not reject immediately")?
@@ -552,22 +772,26 @@ async fn concurrent_wait_rejects_without_displacing_the_active_observer() -> Res
         format!("exec cell {running_cell} already has an active observer")
     );
 
+    let actual = timeout(TEST_TIMEOUT, first_wait)
+        .await
+        .context("active wait was displaced by the rejected observer")??
+        .map_err(anyhow::Error::msg)?;
     assert_eq!(
-        timeout(TEST_TIMEOUT, first_wait)
-            .await
-            .context("active wait was displaced by the rejected observer")??
-            .map_err(anyhow::Error::msg)?,
+        actual,
         WaitOutcome::LiveCell(RuntimeResponse::Yielded {
+            code_mode_host_duration: actual.code_mode_host_duration(),
             cell_id: running_cell.clone(),
             content_items: Vec::new(),
         })
     );
+    let actual = session
+        .terminate(running_cell.clone())
+        .await
+        .map_err(anyhow::Error::msg)?;
     assert_eq!(
-        session
-            .terminate(running_cell.clone())
-            .await
-            .map_err(anyhow::Error::msg)?,
+        actual,
         WaitOutcome::LiveCell(RuntimeResponse::Terminated {
+            code_mode_host_duration: actual.code_mode_host_duration(),
             cell_id: running_cell,
             content_items: Vec::new(),
         })
@@ -582,19 +806,28 @@ async fn dropping_a_wait_retires_its_observer_before_the_next_wait() -> Result<(
     let host = HostHarness::start("grpc://127.0.0.1:0").await?;
     let provider = GrpcCodeModeSessionProvider::new(host.endpoint);
     let session = provider
-        .create_session(Arc::new(NoopCodeModeSessionDelegate))
+        .create_session()
         .await
         .map_err(anyhow::Error::msg)?;
     let mut pending = request("await new Promise(() => {});");
     pending.yield_time_ms = Some(/*value*/ 1);
-    let started = session.execute(pending).await.map_err(anyhow::Error::msg)?;
+    let started = session
+        .execute(
+            pending,
+            Arc::new(NoopCodeModeSessionDelegate),
+            /*preempt*/ None,
+        )
+        .await
+        .map_err(anyhow::Error::msg)?;
     let running_cell = started.cell_id.clone();
+    let actual = started
+        .initial_response()
+        .await
+        .map_err(anyhow::Error::msg)?;
     assert_eq!(
-        started
-            .initial_response()
-            .await
-            .map_err(anyhow::Error::msg)?,
+        actual,
         RuntimeResponse::Yielded {
+            code_mode_host_duration: actual.code_mode_host_duration(),
             cell_id: running_cell.clone(),
             content_items: Vec::new(),
         }
@@ -611,28 +844,35 @@ async fn dropping_a_wait_retires_its_observer_before_the_next_wait() -> Result<(
     first_wait.abort();
     let _ = first_wait.await;
 
-    assert_eq!(
-        timeout(
-            TEST_TIMEOUT,
-            session.wait(WaitRequest {
+    let actual = timeout(
+        TEST_TIMEOUT,
+        session.wait(
+            WaitRequest {
                 cell_id: running_cell.clone(),
                 yield_time_ms: 1,
-            }),
-        )
-        .await
-        .context("replacement wait did not observe cancellation retirement")?
-        .map_err(anyhow::Error::msg)?,
+            },
+            /*preempt*/ None,
+        ),
+    )
+    .await
+    .context("replacement wait did not observe cancellation retirement")?
+    .map_err(anyhow::Error::msg)?;
+    assert_eq!(
+        actual,
         WaitOutcome::LiveCell(RuntimeResponse::Yielded {
+            code_mode_host_duration: actual.code_mode_host_duration(),
             cell_id: running_cell.clone(),
             content_items: Vec::new(),
         })
     );
+    let actual = session
+        .terminate(running_cell.clone())
+        .await
+        .map_err(anyhow::Error::msg)?;
     assert_eq!(
-        session
-            .terminate(running_cell.clone())
-            .await
-            .map_err(anyhow::Error::msg)?,
+        actual,
         WaitOutcome::LiveCell(RuntimeResponse::Terminated {
+            code_mode_host_duration: actual.code_mode_host_duration(),
             cell_id: running_cell,
             content_items: Vec::new(),
         })
@@ -647,14 +887,16 @@ async fn dropping_a_session_off_runtime_retires_its_active_cells() -> Result<()>
     let provider = GrpcCodeModeSessionProvider::new(host.endpoint);
     let delegate = Arc::new(RecordingDelegate::default());
     let session = provider
-        .create_session(delegate.clone())
+        .create_session()
         .await
         .map_err(anyhow::Error::msg)?;
     let mut pending = request("await new Promise(() => {});");
     pending.yield_time_ms = Some(/*value*/ 1);
+    let actual = execute(&session, pending, delegate.clone()).await?;
     assert_eq!(
-        execute(&session, pending).await?,
+        actual,
         RuntimeResponse::Yielded {
+            code_mode_host_duration: actual.code_mode_host_duration(),
             cell_id: cell_id("1"),
             content_items: Vec::new(),
         }
@@ -692,11 +934,11 @@ async fn large_unary_tool_completion_does_not_block_an_independent_session() -> 
         release: Semaphore::new(/*permits*/ 0),
     });
     let slow_session = provider
-        .create_session(delegate.clone())
+        .create_session()
         .await
         .map_err(anyhow::Error::msg)?;
     let fast_session = provider
-        .create_session(Arc::new(NoopCodeModeSessionDelegate))
+        .create_session()
         .await
         .map_err(anyhow::Error::msg)?;
     let mut slow_request = request(
@@ -705,7 +947,7 @@ async fn large_unary_tool_completion_does_not_block_an_independent_session() -> 
     slow_request.enabled_tools = vec![tool("large")];
     slow_request.yield_time_ms = Some(/*value*/ 20_000);
     let slow_cell = slow_session
-        .execute(slow_request)
+        .execute(slow_request, delegate.clone(), /*preempt*/ None)
         .await
         .map_err(anyhow::Error::msg)?;
     timeout(TEST_TIMEOUT, delegate.started.acquire())
@@ -713,22 +955,45 @@ async fn large_unary_tool_completion_does_not_block_an_independent_session() -> 
         .context("large tool callback did not start")??
         .forget();
 
+    let actual = execute(
+        &fast_session,
+        request(r#"text("fast-before");"#),
+        Arc::new(NoopCodeModeSessionDelegate),
+    )
+    .await?;
     assert_eq!(
-        execute(&fast_session, request(r#"text("fast-before");"#)).await?,
-        text_response("1", "fast-before")
+        actual,
+        text_response("1", "fast-before", actual.code_mode_host_duration())
     );
 
     delegate.release.add_permits(/*n*/ 1);
     let slow_response = timeout(TEST_TIMEOUT, slow_cell.initial_response());
-    let fast_response = execute(&fast_session, request(r#"text("fast-during");"#));
+    let fast_response = execute(
+        &fast_session,
+        request(r#"text("fast-during");"#),
+        Arc::new(NoopCodeModeSessionDelegate),
+    );
     let (slow_response, fast_response) = tokio::join!(slow_response, fast_response);
 
-    assert_eq!(fast_response?, text_response("2", "fast-during"));
+    let actual = fast_response?;
     assert_eq!(
-        slow_response
-            .context("large unary tool response did not complete")?
-            .map_err(anyhow::Error::msg)?,
-        text_response("1", "8388608")
+        actual,
+        text_response("2", "fast-during", actual.code_mode_host_duration())
+    );
+    let actual = slow_response
+        .context("large unary tool response did not complete")?
+        .map_err(anyhow::Error::msg)?;
+    assert_eq!(
+        actual,
+        RuntimeResponse::Result {
+            code_mode_host_duration: actual.code_mode_host_duration(),
+            cell_id: cell_id("1"),
+            content_items: vec![FunctionCallOutputContentItem::InputText {
+                text: "8388608".to_string(),
+            }],
+            result_buffered_for: Duration::ZERO,
+            error_text: None,
+        }
     );
     slow_session.shutdown().await.map_err(anyhow::Error::msg)?;
     fast_session.shutdown().await.map_err(anyhow::Error::msg)?;
@@ -744,7 +1009,7 @@ async fn single_subscription_processes_slow_and_fast_tools_concurrently() -> Res
         release: Semaphore::new(/*permits*/ 0),
     });
     let session = provider
-        .create_session(delegate.clone())
+        .create_session()
         .await
         .map_err(anyhow::Error::msg)?;
 
@@ -752,7 +1017,10 @@ async fn single_subscription_processes_slow_and_fast_tools_concurrently() -> Res
         request(r#"const result = await tools.large({}); text(String(result.value.length));"#);
     slow.enabled_tools = vec![tool("large")];
     slow.yield_time_ms = Some(/*value*/ 20_000);
-    let slow_cell = session.execute(slow).await.map_err(anyhow::Error::msg)?;
+    let slow_cell = session
+        .execute(slow, delegate.clone(), /*preempt*/ None)
+        .await
+        .map_err(anyhow::Error::msg)?;
     timeout(TEST_TIMEOUT, delegate.started.acquire())
         .await
         .context("slow tool did not start")??
@@ -760,18 +1028,28 @@ async fn single_subscription_processes_slow_and_fast_tools_concurrently() -> Res
 
     let mut fast = request(r#"const result = await tools.fast({}); text(result.value);"#);
     fast.enabled_tools = vec![tool("fast")];
+    let actual = execute(&session, fast, delegate.clone()).await?;
     assert_eq!(
-        execute(&session, fast).await?,
-        text_response("2", "isolated")
+        actual,
+        text_response("2", "isolated", actual.code_mode_host_duration())
     );
 
     delegate.release.add_permits(/*n*/ 1);
+    let actual = timeout(TEST_TIMEOUT, slow_cell.initial_response())
+        .await
+        .context("slow tool did not finish")?
+        .map_err(anyhow::Error::msg)?;
     assert_eq!(
-        timeout(TEST_TIMEOUT, slow_cell.initial_response())
-            .await
-            .context("slow tool did not finish")?
-            .map_err(anyhow::Error::msg)?,
-        text_response("1", "8388608")
+        actual,
+        RuntimeResponse::Result {
+            code_mode_host_duration: actual.code_mode_host_duration(),
+            cell_id: cell_id("1"),
+            content_items: vec![FunctionCallOutputContentItem::InputText {
+                text: "8388608".to_string(),
+            }],
+            result_buffered_for: Duration::ZERO,
+            error_text: None,
+        }
     );
     session.shutdown().await.map_err(anyhow::Error::msg)?;
     Ok(())
@@ -782,72 +1060,87 @@ async fn sessions_enforce_independent_yield_limits() -> Result<()> {
     let host = HostHarness::start("grpc://127.0.0.1:0").await?;
     let provider = GrpcCodeModeSessionProvider::new(host.endpoint);
     let limited = provider
-        .create_session_with_limits(
-            Arc::new(NoopCodeModeSessionDelegate),
-            CodeModeSessionCellExecutionLimits {
-                max_yield_time_ms: Some(/*value*/ 1),
-                max_heap_size_bytes: Some(/*value*/ 16 * 1024 * 1024),
-            },
-        )
+        .create_session_with_limits(CodeModeSessionCellExecutionLimits {
+            max_yield_time_ms: Some(/*value*/ 1),
+            max_heap_size_bytes: Some(/*value*/ 16 * 1024 * 1024),
+        })
         .await
         .map_err(anyhow::Error::msg)?;
     let other = provider
-        .create_session_with_limits(
-            Arc::new(NoopCodeModeSessionDelegate),
-            CodeModeSessionCellExecutionLimits {
-                max_yield_time_ms: Some(/*value*/ 1_000),
-                max_heap_size_bytes: None,
-            },
-        )
+        .create_session_with_limits(CodeModeSessionCellExecutionLimits {
+            max_yield_time_ms: Some(/*value*/ 1_000),
+            max_heap_size_bytes: None,
+        })
         .await
         .map_err(anyhow::Error::msg)?;
 
     let mut pending = request("await new Promise(() => {});");
     pending.yield_time_ms = Some(/*value*/ 60_000);
+    let actual = execute(&limited, pending, Arc::new(NoopCodeModeSessionDelegate)).await?;
     assert_eq!(
-        execute(&limited, pending).await?,
+        actual,
         RuntimeResponse::Yielded {
+            code_mode_host_duration: actual.code_mode_host_duration(),
             cell_id: cell_id("1"),
             content_items: Vec::new(),
         }
     );
-    assert_eq!(
-        timeout(
-            TEST_TIMEOUT,
-            limited.wait(WaitRequest {
+    let actual = timeout(
+        TEST_TIMEOUT,
+        limited.wait(
+            WaitRequest {
                 cell_id: cell_id("1"),
                 yield_time_ms: 60_000,
-            }),
-        )
-        .await
-        .context("session yield limit did not bound an explicit wait")?
-        .map_err(anyhow::Error::msg)?,
+            },
+            /*preempt*/ None,
+        ),
+    )
+    .await
+    .context("session yield limit did not bound an explicit wait")?
+    .map_err(anyhow::Error::msg)?;
+    assert_eq!(
+        actual,
         WaitOutcome::LiveCell(RuntimeResponse::Yielded {
+            code_mode_host_duration: actual.code_mode_host_duration(),
             cell_id: cell_id("1"),
             content_items: Vec::new(),
         })
     );
+    let actual = execute(
+        &other,
+        request(r#"await new Promise(resolve => setTimeout(resolve, 25)); text("isolated");"#),
+        Arc::new(NoopCodeModeSessionDelegate),
+    )
+    .await?;
     assert_eq!(
-        execute(
-            &other,
-            request(r#"await new Promise(resolve => setTimeout(resolve, 25)); text("isolated");"#),
-        )
-        .await?,
-        text_response("1", "isolated")
+        actual,
+        text_response("1", "isolated", actual.code_mode_host_duration())
     );
+    let actual = limited
+        .terminate(cell_id("1"))
+        .await
+        .map_err(anyhow::Error::msg)?;
     assert_eq!(
-        limited
-            .terminate(cell_id("1"))
-            .await
-            .map_err(anyhow::Error::msg)?,
+        actual,
         WaitOutcome::LiveCell(RuntimeResponse::Terminated {
+            code_mode_host_duration: actual.code_mode_host_duration(),
             cell_id: cell_id("1"),
             content_items: Vec::new(),
         })
     );
+    let actual = execute(
+        &limited,
+        request("await new Promise(() => {});"),
+        Arc::new(NoopCodeModeSessionDelegate),
+    )
+    .await?;
     assert_eq!(
-        execute(&limited, request(r#"text("recovered");"#)).await?,
-        text_response("2", "recovered")
+        actual,
+        RuntimeResponse::Yielded {
+            code_mode_host_duration: actual.code_mode_host_duration(),
+            cell_id: cell_id("2"),
+            content_items: Vec::new(),
+        }
     );
     limited.shutdown().await.map_err(anyhow::Error::msg)?;
     other.shutdown().await.map_err(anyhow::Error::msg)?;
@@ -897,5 +1190,298 @@ async fn dropping_a_grpc_lease_retires_its_server_session() -> Result<()> {
     })
     .await
     .context("dropping the gRPC lease did not retire its server session")??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cached_session_recovers_after_a_remote_host_restarts() -> Result<()> {
+    let mut original = HostHarness::start("grpc://127.0.0.1:0").await?;
+    let listen_url = original
+        .endpoint
+        .replacen("http://", "grpc://", /*count*/ 1);
+    let provider = GrpcCodeModeSessionProvider::new(original.endpoint.clone());
+    let delegate = Arc::new(RecordingDelegate::default());
+    let session = provider
+        .create_session()
+        .await
+        .map_err(anyhow::Error::msg)?;
+
+    let saved = execute(
+        &session,
+        request(r#"store("saved", "before restart"); text(load("saved"));"#),
+        delegate.clone(),
+    )
+    .await?;
+    assert_eq!(
+        saved,
+        text_response("1", "before restart", saved.code_mode_host_duration())
+    );
+
+    let mut pending = request("await tools.echo({generation: 1}); await new Promise(() => {});");
+    pending.enabled_tools = vec![tool("echo")];
+    pending.yield_time_ms = Some(/*value*/ 1);
+    let started = session
+        .execute(pending, delegate.clone(), /*preempt*/ None)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    let old_cell_id = started.cell_id.clone();
+    assert_eq!(old_cell_id, cell_id("2"));
+    assert!(matches!(
+        started.initial_response().await,
+        Ok(RuntimeResponse::Yielded { .. })
+    ));
+
+    let interrupted_wait = start_active_wait(
+        Arc::clone(&session),
+        WaitRequest {
+            cell_id: old_cell_id.clone(),
+            yield_time_ms: 60_000,
+        },
+    )
+    .await?;
+    timeout(TEST_TIMEOUT, async {
+        while delegate
+            .invocations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .context("original host did not dispatch its tool callback")?;
+    original
+        ._child
+        .kill()
+        .await
+        .context("stop the original gRPC host")?;
+    assert!(
+        timeout(TEST_TIMEOUT, interrupted_wait)
+            .await
+            .context("host loss did not interrupt the pending wait")?
+            .context("interrupted wait task panicked")?
+            .is_err()
+    );
+    timeout(TEST_TIMEOUT, async {
+        loop {
+            if delegate
+                .closed_cells
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains(&old_cell_id)
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .context("host loss did not retire the original generation's cell")?;
+
+    let _replacement = HostHarness::start(&listen_url).await?;
+    assert!(session.terminate(old_cell_id.clone()).await.is_err());
+
+    let mut rejected = request(r#"await tools.echo({must_not_run: true});"#);
+    rejected.enabled_tools = vec![tool("echo")];
+    let first = session.execute(rejected.clone(), delegate.clone(), /*preempt*/ None);
+    let concurrent = session.execute(rejected.clone(), delegate.clone(), /*preempt*/ None);
+    let queued = session.execute(rejected, delegate.clone(), /*preempt*/ None);
+    let queued_wait = session.wait(
+        WaitRequest {
+            cell_id: old_cell_id.clone(),
+            yield_time_ms: 1,
+        },
+        /*preempt*/ None,
+    );
+    let (first, concurrent) = timeout(TEST_TIMEOUT, async { tokio::join!(first, concurrent) })
+        .await
+        .context("concurrent recovery calls did not finish")?;
+    let reset = first.err().expect("first call must report the reset");
+    assert_eq!(
+        reset,
+        concat!(
+            "The exec runtime was replaced. Stored values and running cells were lost. ",
+            "Prior external tool operations may have completed; inspect their results before retrying. ",
+            "You may continue with a fresh exec call.",
+        )
+    );
+    assert_eq!(concurrent.err().expect("concurrent call must fail"), reset);
+    // Calls created before recovery must still fail even if first polled afterward.
+    assert_eq!(queued.await.err().expect("queued call must fail"), reset);
+    assert_eq!(queued_wait.await.unwrap_err(), reset);
+    let mut callback = request(
+        r#"const result = await tools.echo({generation: 2}); notify("reconnected"); text([result.value, load("saved") ?? null]);"#,
+    );
+    callback.tool_call_id = "reconnected-call".to_string();
+    callback.enabled_tools = vec![tool("echo")];
+    let (callback_response, concurrent_response) = tokio::join!(
+        execute(&session, callback, delegate.clone()),
+        execute(&session, request(r#"text("concurrent")"#), delegate.clone()),
+    );
+    let callback_response = callback_response?;
+    let RuntimeResponse::Result {
+        cell_id: callback_cell_id,
+        ..
+    } = &callback_response
+    else {
+        anyhow::bail!("reconnected tool call did not complete");
+    };
+    let callback_cell_id = callback_cell_id.clone();
+    assert_eq!(
+        callback_response,
+        text_response(
+            callback_cell_id.as_str(),
+            r#"["output",null]"#,
+            callback_response.code_mode_host_duration()
+        )
+    );
+    let concurrent_response = concurrent_response?;
+    let RuntimeResponse::Result {
+        cell_id: concurrent_cell_id,
+        ..
+    } = &concurrent_response
+    else {
+        anyhow::bail!("concurrent reconnected cell did not complete");
+    };
+    let concurrent_cell_id = concurrent_cell_id.clone();
+    assert_eq!(
+        concurrent_response,
+        text_response(
+            concurrent_cell_id.as_str(),
+            "concurrent",
+            concurrent_response.code_mode_host_duration()
+        )
+    );
+    let mut replacement_cell_ids = [callback_cell_id.as_str(), concurrent_cell_id.as_str()];
+    replacement_cell_ids.sort_unstable();
+    assert_eq!(replacement_cell_ids, ["g2:1", "g2:2"]);
+    assert_eq!(
+        delegate
+            .invocations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|invocation| (invocation.cell_id.clone(), invocation.input.clone()))
+            .collect::<Vec<_>>(),
+        vec![
+            (old_cell_id.clone(), Some(json!({ "generation": 1 }))),
+            (callback_cell_id.clone(), Some(json!({ "generation": 2 }))),
+        ]
+    );
+    assert_eq!(
+        *delegate
+            .notifications
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner),
+        vec![(
+            "reconnected-call".to_string(),
+            callback_cell_id,
+            "reconnected".to_string(),
+        )]
+    );
+
+    let mut pending = request("await new Promise(() => {});");
+    pending.yield_time_ms = Some(/*value*/ 1);
+    let started = session
+        .execute(pending, delegate.clone(), /*preempt*/ None)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    let replacement_cell_id = started.cell_id.clone();
+    assert_eq!(replacement_cell_id, cell_id("g2:3"));
+    let actual = started
+        .initial_response()
+        .await
+        .map_err(anyhow::Error::msg)?;
+    assert_eq!(
+        actual,
+        RuntimeResponse::Yielded {
+            code_mode_host_duration: actual.code_mode_host_duration(),
+            cell_id: replacement_cell_id.clone(),
+            content_items: Vec::new(),
+        }
+    );
+    let actual = session
+        .wait(
+            WaitRequest {
+                cell_id: replacement_cell_id.clone(),
+                yield_time_ms: 1,
+            },
+            /*preempt*/ None,
+        )
+        .await
+        .map_err(anyhow::Error::msg)?;
+    assert_eq!(
+        actual,
+        WaitOutcome::LiveCell(RuntimeResponse::Yielded {
+            code_mode_host_duration: actual.code_mode_host_duration(),
+            cell_id: replacement_cell_id.clone(),
+            content_items: Vec::new(),
+        })
+    );
+    let actual = session
+        .terminate(replacement_cell_id.clone())
+        .await
+        .map_err(anyhow::Error::msg)?;
+    assert_eq!(
+        actual,
+        WaitOutcome::LiveCell(RuntimeResponse::Terminated {
+            code_mode_host_duration: actual.code_mode_host_duration(),
+            cell_id: replacement_cell_id,
+            content_items: Vec::new(),
+        })
+    );
+
+    let stale_wait = session
+        .wait(
+            WaitRequest {
+                cell_id: old_cell_id.clone(),
+                yield_time_ms: 1,
+            },
+            /*preempt*/ None,
+        )
+        .await
+        .unwrap_err();
+    assert!(stale_wait.contains("stale code-mode host generation"));
+    let stale_termination = session.terminate(old_cell_id).await.unwrap_err();
+    assert!(stale_termination.contains("stale code-mode host generation"));
+    session.shutdown().await.map_err(anyhow::Error::msg)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_socket_endpoints_execute_code_mode_cells() -> Result<()> {
+    let directory = tempfile::tempdir().context("create Unix socket directory")?;
+    let socket_path = directory.path().join("grpc.sock");
+    let listener = UnixListener::bind(&socket_path).context("bind code-mode Unix socket")?;
+    let server = tokio::spawn(
+        Server::builder()
+            .add_service(CodeModeHostServer::new(GrpcCodeModeHost::new()))
+            .serve_with_incoming(UnixListenerStream::new(listener)),
+    );
+
+    for endpoint in [
+        format!("unix://{}", socket_path.display()),
+        format!("unix:{}", socket_path.display()),
+    ] {
+        let session = GrpcCodeModeSessionProvider::new(endpoint)
+            .create_session()
+            .await
+            .map_err(anyhow::Error::msg)?;
+        let actual = execute(
+            &session,
+            request(r#"text("unix socket")"#),
+            Arc::new(NoopCodeModeSessionDelegate),
+        )
+        .await?;
+        assert_eq!(
+            actual,
+            text_response("1", "unix socket", actual.code_mode_host_duration())
+        );
+        session.shutdown().await.map_err(anyhow::Error::msg)?;
+    }
+
+    server.abort();
     Ok(())
 }

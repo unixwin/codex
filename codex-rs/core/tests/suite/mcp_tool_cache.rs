@@ -1,13 +1,26 @@
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use anyhow::Context;
 use codex_config::Constrained;
 use codex_config::types::McpServerConfig;
+use codex_config::types::McpServerTransportConfig;
 use codex_core::NewThread;
 use codex_core::StartThreadOptions;
+use codex_core::TurnInputRequest;
+use codex_core::config::Config;
 use codex_exec_server::ExecutorFileSystem;
 use codex_exec_server::RemoveOptions;
+use codex_extension_api::ExtensionFuture;
+use codex_extension_api::ExtensionRegistryBuilder;
+use codex_extension_api::McpServerContribution;
+use codex_extension_api::McpServerContributionContext;
+use codex_extension_api::McpServerContributor;
+use codex_mcp::CODEX_APPS_MCP_SERVER_NAME;
+use codex_protocol::mcp::McpServerConnectionStatus;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::EventMsg;
@@ -16,20 +29,34 @@ use codex_protocol::protocol::McpStartupStatus;
 use codex_protocol::protocol::Op;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
+use codex_protocol::protocol::ThreadSettingsOverrides;
 use codex_protocol::user_input::UserInput;
 use codex_utils_path_uri::PathUri;
 use core_test_support::apps_test_server::AppsTestServer;
+use core_test_support::apps_test_server::SEARCH_CALENDAR_CREATE_TOOL;
+use core_test_support::apps_test_server::SEARCH_CALENDAR_NAMESPACE;
+use core_test_support::apps_test_server::apps_enabled_builder;
+use core_test_support::is_remote_test_environment;
 use core_test_support::responses;
 use core_test_support::responses::ResponseMock;
 use core_test_support::responses::mount_sse_once;
 use core_test_support::skip_if_no_network;
 use core_test_support::skip_if_wine_exec;
 use core_test_support::test_codex::test_codex;
+use core_test_support::test_codex::test_env;
 use core_test_support::wait_for_event;
 use core_test_support::wait_for_mcp_server;
 use pretty_assertions::assert_eq;
 use serde_json::Value;
 use serde_json::json;
+use test_case::test_case;
+use tracing::Subscriber;
+use tracing::span::Attributes;
+use tracing::span::Id;
+use tracing_subscriber::Layer;
+use tracing_subscriber::layer::Context as LayerContext;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 
 use super::rmcp_client::remote_aware_environment_id;
 use super::rmcp_client::remote_aware_stdio_server_bin;
@@ -37,21 +64,28 @@ use super::rmcp_client::remote_aware_stdio_server_bin;
 const SERVER_NAME: &str = "cached_rmcp";
 const NAMESPACE: &str = "mcp__cached_rmcp";
 
-fn user_turn(prompt: &str) -> Op {
-    Op::UserInput {
-        items: vec![UserInput::Text {
-            text: prompt.to_string(),
-            text_elements: Vec::new(),
-        }],
-        final_output_json_schema: None,
-        responsesapi_client_metadata: None,
-        additional_context: Default::default(),
-        thread_settings: codex_protocol::protocol::ThreadSettingsOverrides {
-            approval_policy: Some(AskForApproval::Never),
-            permission_profile: Some(PermissionProfile::Disabled),
-            ..Default::default()
-        },
+struct McpBindingCaptureCounter(Arc<AtomicUsize>);
+
+impl<S: Subscriber> Layer<S> for McpBindingCaptureCounter {
+    fn on_new_span(&self, attributes: &Attributes<'_>, _id: &Id, _context: LayerContext<'_, S>) {
+        if attributes.metadata().target() == "codex_mcp::connection_manager::tool_catalog"
+            && attributes.metadata().name() == "capture_binding_with_metadata"
+        {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
     }
+}
+
+fn user_turn(prompt: &str) -> TurnInputRequest {
+    TurnInputRequest::user_input(vec![UserInput::Text {
+        text: prompt.to_string(),
+        text_elements: Vec::new(),
+    }])
+    .with_thread_settings(ThreadSettingsOverrides {
+        approval_policy: Some(AskForApproval::Never),
+        permission_profile: Some(PermissionProfile::Disabled),
+        ..Default::default()
+    })
 }
 
 fn process_label(pid: &str) -> String {
@@ -88,7 +122,10 @@ async fn wait_for_new_pid(
 ) -> anyhow::Result<String> {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if let Ok(contents) = fs.read_file_text(path, /*sandbox*/ None).await {
+            if let Ok(contents) = fs
+                .read_file_text(path, Default::default(), /*sandbox*/ None)
+                .await
+            {
                 let pid = contents.trim();
                 if !pid.is_empty() && Some(pid) != previous_pid {
                     return pid.to_string();
@@ -112,10 +149,12 @@ async fn mcp_calls_stay_bound_to_each_thread() -> anyhow::Result<()> {
     let responses_server = responses::start_mock_server().await;
     let command = remote_aware_stdio_server_bin()?;
     let environment_id = remote_aware_environment_id();
+    let test_env = test_env().await?;
     let make_server = |marker| {
         serde_json::from_value::<McpServerConfig>(json!({
             "command": command,
             "environment_id": environment_id,
+            "cwd": test_env.cwd(),
             "env": {
                 "MCP_TEST_DYNAMIC_SERVER_METADATA": "1",
                 "MCP_TEST_VALUE": marker,
@@ -141,7 +180,7 @@ async fn mcp_calls_stay_bound_to_each_thread() -> anyhow::Result<()> {
                 .set(servers)
                 .expect("first thread should accept its MCP servers");
         })
-        .build_with_auto_env(&responses_server)
+        .build_with_environment(&responses_server, test_env)
         .await?;
 
     let mut second_config = fixture.config.clone();
@@ -190,7 +229,7 @@ async fn mcp_calls_stay_bound_to_each_thread() -> anyhow::Result<()> {
         )
         .await;
         thread
-            .submit(user_turn(&format!("Call the {SERVER_NAME} echo tool.")))
+            .start_or_steer_turn(user_turn(&format!("Call the {SERVER_NAME} echo tool.")))
             .await?;
         let EventMsg::McpToolCallEnd(end) = wait_for_event(
             thread,
@@ -246,9 +285,178 @@ async fn mcp_calls_stay_bound_to_each_thread() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cached_http_mcp_starts_lazily_for_subagents() -> anyhow::Result<()> {
+#[tokio::test]
+async fn apps_cache_filled_during_binding_capture_reaches_the_model() -> anyhow::Result<()> {
     skip_if_no_network!(Ok(()));
+
+    struct ChildAppsEndpoint(String);
+
+    impl McpServerContributor<Config> for ChildAppsEndpoint {
+        fn id(&self) -> &'static str {
+            "child_apps_cache_test"
+        }
+
+        fn contribute<'a>(
+            &'a self,
+            context: McpServerContributionContext<'a, Config>,
+        ) -> ExtensionFuture<'a, Vec<McpServerContribution>> {
+            Box::pin(async move {
+                if !matches!(context.session_source(), Some(SessionSource::SubAgent(_))) {
+                    return Vec::new();
+                }
+                vec![McpServerContribution::HostedApps {
+                    config: Box::new(
+                        serde_json::from_value(json!({ "url": self.0 }))
+                            .expect("child Apps MCP config"),
+                    ),
+                    protocol_mode: None,
+                }]
+            })
+        }
+    }
+
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let server = responses::start_mock_server().await;
+        let tools_available = Arc::new(AtomicBool::new(false));
+        let apps =
+            AppsTestServer::mount_with_tools_available_when(&server, Arc::clone(&tools_available))
+                .await?;
+        let waiting_server = responses::start_mock_server().await;
+        let (waiting, waiting_startup) =
+            AppsTestServer::mount_with_startup_control(&waiting_server).await?;
+        let pending_server = responses::start_mock_server().await;
+        let (pending_apps, pending_startup) =
+            AppsTestServer::mount_with_startup_control(&pending_server).await?;
+        // Gate only the child's MCP endpoint, leaving backend directory requests unblocked.
+        let mut extensions = ExtensionRegistryBuilder::new();
+        extensions.mcp_server_contributor(Arc::new(ChildAppsEndpoint(format!(
+            "{}/api/codex/ps/mcp",
+            pending_apps.chatgpt_base_url
+        ))));
+        let test = apps_enabled_builder(apps.chatgpt_base_url)
+            .with_model_info_override("gpt-5.5", |model| model.supports_search_tool = false)
+            .with_extensions(Arc::new(extensions.build()))
+            .with_config(move |config| {
+                // Keep the gated HTTP request on the app host. Wine's executor serializes RPCs,
+                // so blocking it here would also block the peer startup that releases this gate.
+                config
+                    .mcp_servers
+                    .set(std::collections::HashMap::from([(
+                        SERVER_NAME.to_string(),
+                        serde_json::from_value(json!({
+                            "url": format!("{}/api/codex/ps/mcp", waiting.chatgpt_base_url),
+                            "http_headers": { "Authorization": "Bearer cache-test-token" },
+                            "enabled_tools": ["calendar_list_events"],
+                        }))
+                        .expect("cacheable MCP config"),
+                    )]))
+                    .expect("test MCP config");
+            })
+            .build_with_auto_env(&server)
+            .await?;
+        // Startup emits one summary for both servers, not one event per server.
+        let EventMsg::McpStartupComplete(startup) = wait_for_event(&test.codex, |event| {
+            matches!(event, EventMsg::McpStartupComplete(_))
+        })
+        .await
+        else {
+            unreachable!("event predicate guarantees the startup summary");
+        };
+        assert_eq!(
+            startup
+                .ready
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>(),
+            std::collections::BTreeSet::from([
+                CODEX_APPS_MCP_SERVER_NAME.to_string(),
+                SERVER_NAME.to_string(),
+            ])
+        );
+
+        let release_apps = pending_startup.hold_next_successful_initialize();
+        let release_waiting = waiting_startup.hold_next_successful_initialize();
+        let NewThread { thread: child, .. } = test
+            .thread_manager
+            .start_thread(StartThreadOptions {
+                session_source: Some(SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+                    parent_thread_id: test.session_configured.thread_id,
+                    depth: 1,
+                    agent_path: None,
+                    agent_nickname: None,
+                    agent_role: None,
+                })),
+                ..StartThreadOptions::new(test.config.clone())
+            })
+            .await?;
+        assert_eq!(waiting_startup.initialize_attempts(), 1);
+        let response = mount_sse_once(
+            &server,
+            responses::sse(vec![
+                responses::ev_response_created("cache-refresh"),
+                responses::ev_assistant_message("done", "done"),
+                responses::ev_completed("cache-refresh"),
+            ]),
+        )
+        .await;
+        child
+            .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Mention {
+                name: SERVER_NAME.to_string(),
+                path: format!("mcp://{SERVER_NAME}"),
+            }]))
+            .await?;
+        wait_for_event(&child, |event| {
+            matches!(event, EventMsg::McpStartupUpdate(update)
+            if update.server == SERVER_NAME && matches!(update.status, McpStartupStatus::Starting))
+        })
+        .await;
+
+        // A peer fills the initially empty shared Apps cache while capture waits for the named server.
+        tools_available.store(true, Ordering::SeqCst);
+        let mut peer_config = test.config.clone();
+        peer_config
+            .mcp_servers
+            .set(std::collections::HashMap::new())?;
+        let NewThread { thread: peer, .. } = test
+            .thread_manager
+            .start_thread(StartThreadOptions::new(peer_config))
+            .await?;
+        wait_for_mcp_server(&peer, CODEX_APPS_MCP_SERVER_NAME).await?;
+        release_waiting.send(())?;
+        wait_for_event(&child, |event| matches!(event, EventMsg::TurnComplete(_))).await;
+        // The child's own Apps client must still be pending when its request reaches inference.
+        release_apps.send(())?;
+        let body = response.single_request().body_json();
+        assert!(
+            responses::namespace_child_tool(
+                &body,
+                SEARCH_CALENDAR_NAMESPACE,
+                SEARCH_CALENDAR_CREATE_TOOL,
+            )
+            .is_some(),
+            "the first model request must include the peer's Apps tools: {body}"
+        );
+
+        child.shutdown_and_wait().await?;
+        peer.shutdown_and_wait().await?;
+        Ok(())
+    })
+    .await
+    .context("timed out exercising an Apps cache fill during binding capture")?
+}
+
+#[test_case(false, false, 1; "optional server uses cache")]
+#[test_case(true, false, 1; "required server uses cache")]
+#[test_case(false, true, 2; "headers helper bypasses cache")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cached_http_mcp_starts_lazily_for_subagents(
+    required: bool,
+    with_headers_helper: bool,
+    expected_startup_attempts: usize,
+) -> anyhow::Result<()> {
+    skip_if_no_network!(Ok(()));
+    if with_headers_helper && is_remote_test_environment() {
+        return Ok(());
+    }
 
     let responses_server = responses::start_mock_server().await;
     let (http_server, startup_control) =
@@ -269,6 +477,7 @@ async fn cached_http_mcp_starts_lazily_for_subagents() -> anyhow::Result<()> {
                     "url": server_url,
                     "http_headers": { "Authorization": "Bearer cached-http-test-token" },
                     "enabled_tools": ["calendar_create_event"],
+                    "required": required,
                     "startup_timeout_sec": 10,
                 }))
                 .expect("HTTP MCP server configuration"),
@@ -283,6 +492,24 @@ async fn cached_http_mcp_starts_lazily_for_subagents() -> anyhow::Result<()> {
     wait_for_mcp_server(&fixture.codex, SERVER_NAME).await?;
     assert_eq!(startup_control.initialize_attempts(), 1);
 
+    let mut subagent_config = fixture.config.clone();
+    if with_headers_helper {
+        let mut servers = subagent_config.mcp_servers.get().clone();
+        let server = servers.get_mut(SERVER_NAME).expect("cached HTTP server");
+        let McpServerTransportConfig::StreamableHttp {
+            http_headers_helper,
+            ..
+        } = &mut server.transport
+        else {
+            unreachable!("expected HTTP transport");
+        };
+        *http_headers_helper = Some(if cfg!(windows) {
+            r#"echo {"X-Cache-Test":"helper"}"#.to_string()
+        } else {
+            r#"printf '{"X-Cache-Test":"helper"}'"#.to_string()
+        });
+        subagent_config.mcp_servers.set(servers)?;
+    }
     let NewThread {
         thread: subagent, ..
     } = fixture
@@ -295,10 +522,16 @@ async fn cached_http_mcp_starts_lazily_for_subagents() -> anyhow::Result<()> {
                 agent_nickname: None,
                 agent_role: None,
             })),
-            ..StartThreadOptions::new(fixture.config.clone())
+            ..StartThreadOptions::new(subagent_config)
         })
         .await?;
-    assert_eq!(startup_control.initialize_attempts(), 1);
+    if with_headers_helper {
+        wait_for_mcp_server(&subagent, SERVER_NAME).await?;
+    }
+    assert_eq!(
+        startup_control.initialize_attempts(),
+        expected_startup_attempts
+    );
 
     let call_id = "http-call";
     let call_response = mount_sse_once(
@@ -324,7 +557,7 @@ async fn cached_http_mcp_starts_lazily_for_subagents() -> anyhow::Result<()> {
     )
     .await;
     subagent
-        .submit(user_turn("Call the cached HTTP tool."))
+        .start_or_steer_turn(user_turn("Call the cached HTTP tool."))
         .await?;
     wait_for_event(&subagent, |event| {
         matches!(event, EventMsg::TurnComplete(_))
@@ -346,7 +579,8 @@ async fn cached_http_mcp_starts_lazily_for_subagents() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+// Keep spawned tasks on the thread with the scoped tracing subscriber.
+#[tokio::test(flavor = "current_thread")]
 async fn cached_mcp_startup_is_eager_for_root_and_lazy_for_subagents() -> anyhow::Result<()> {
     skip_if_wine_exec!(
         Ok(()),
@@ -354,12 +588,18 @@ async fn cached_mcp_startup_is_eager_for_root_and_lazy_for_subagents() -> anyhow
     );
     skip_if_no_network!(Ok(()));
 
+    let binding_captures = Arc::new(AtomicUsize::new(0));
+    let _tracing = tracing_subscriber::registry()
+        .with(McpBindingCaptureCounter(Arc::clone(&binding_captures)))
+        .set_default();
+
     let responses_server = responses::start_mock_server().await;
     let command = remote_aware_stdio_server_bin()?;
     let environment_id = remote_aware_environment_id();
     let fixture = test_codex()
         .with_model_info_override("gpt-5.4", |model| model.supports_search_tool = false)
         .with_config(move |config| {
+            config.update_plan_enabled = true;
             config.permissions.approval_policy = Constrained::allow_any(AskForApproval::Never);
             config
                 .permissions
@@ -374,6 +614,7 @@ async fn cached_mcp_startup_is_eager_for_root_and_lazy_for_subagents() -> anyhow
                 serde_json::from_value(json!({
                     "command": command,
                     "environment_id": environment_id,
+                    "cwd": config.cwd,
                     "env": {
                         "MCP_TEST_APP_ONLY_CWD_MARKER_FILE": app_only_cwd_marker_file,
                         "MCP_TEST_INITIALIZE_BARRIER_FILE": barrier_file,
@@ -407,10 +648,18 @@ async fn cached_mcp_startup_is_eager_for_root_and_lazy_for_subagents() -> anyhow
         ]),
     )
     .await;
-    fixture.codex.submit(user_turn("use the echo tool")).await?;
-    let first_pid = wait_for_new_pid(fs.as_ref(), &pid_file, /*previous_pid*/ None).await?;
-    fs.write_file(&barrier_file, b"ready".to_vec(), /*sandbox*/ None)
+    fixture
+        .codex
+        .start_or_steer_turn(user_turn("use the echo tool"))
         .await?;
+    let first_pid = wait_for_new_pid(fs.as_ref(), &pid_file, /*previous_pid*/ None).await?;
+    fs.write_file(
+        &barrier_file,
+        b"ready".to_vec(),
+        Default::default(),
+        /*sandbox*/ None,
+    )
+    .await?;
     wait_for_event(&fixture.codex, |event| {
         matches!(event, EventMsg::TurnComplete(_))
     })
@@ -439,6 +688,7 @@ async fn cached_mcp_startup_is_eager_for_root_and_lazy_for_subagents() -> anyhow
         RemoveOptions {
             recursive: false,
             force: false,
+            follow_symlinks: true,
         },
         /*sandbox*/ None,
     )
@@ -446,6 +696,7 @@ async fn cached_mcp_startup_is_eager_for_root_and_lazy_for_subagents() -> anyhow
     fs.write_file(
         &app_only_cwd_marker_file,
         b"app-only".to_vec(),
+        Default::default(),
         /*sandbox*/ None,
     )
     .await?;
@@ -467,17 +718,31 @@ async fn cached_mcp_startup_is_eager_for_root_and_lazy_for_subagents() -> anyhow
         .await?;
     second_thread.submit(Op::Interrupt).await?;
 
+    binding_captures.store(0, Ordering::SeqCst);
     let unused_response = mount_sse_once(
         &responses_server,
         responses::sse(vec![
             responses::ev_response_created("unused"),
-            responses::ev_assistant_message("unused-message", "done"),
+            responses::ev_function_call(
+                "unused-plan",
+                "update_plan",
+                r#"{"plan":[{"step":"Work without MCP tools","status":"in_progress"}]}"#,
+            ),
             responses::ev_completed("unused"),
         ]),
     )
     .await;
+    let unused_done_response = mount_sse_once(
+        &responses_server,
+        responses::sse(vec![
+            responses::ev_response_created("unused-done"),
+            responses::ev_assistant_message("unused-message", "done"),
+            responses::ev_completed("unused-done"),
+        ]),
+    )
+    .await;
     second_thread
-        .submit(user_turn("Do not call any MCP tools."))
+        .start_or_steer_turn(user_turn("Do not call any MCP tools."))
         .await?;
     let mut reported_ready_before_startup = false;
     wait_for_event(&second_thread, |event| {
@@ -494,13 +759,30 @@ async fn cached_mcp_startup_is_eager_for_root_and_lazy_for_subagents() -> anyhow
         !reported_ready_before_startup,
         "a dormant MCP server must not be reported as ready"
     );
-    assert_definition(
-        &unused_response,
-        &format!("Tools in the {NAMESPACE} namespace."),
-        &format!("Echo from {cached_process}."),
+    for response in [&unused_response, &unused_done_response] {
+        assert_definition(
+            response,
+            &format!("Use the tools from {cached_process}."),
+            &format!("Echo from {cached_process}."),
+        );
+    }
+    assert_eq!(
+        binding_captures.load(Ordering::SeqCst),
+        1,
+        "both model steps must share one binding while the cached server stays dormant"
+    );
+    let (mcp_config, _) = second_thread.current_mcp_config_and_runtime_context().await;
+    assert_eq!(
+        second_thread
+            .mcp_connection_statuses(&mcp_config)
+            .await
+            .get(SERVER_NAME),
+        Some(&McpServerConnectionStatus::NotStarted),
     );
     assert_eq!(
-        fs.read_file_text(&pid_file, /*sandbox*/ None).await?.trim(),
+        fs.read_file_text(&pid_file, Default::default(), /*sandbox*/ None)
+            .await?
+            .trim(),
         eager_pid,
         "cached tool definitions should not start an unused subagent-owned MCP process"
     );
@@ -540,7 +822,7 @@ async fn cached_mcp_startup_is_eager_for_root_and_lazy_for_subagents() -> anyhow
     let second_for_turn = Arc::clone(&second_thread);
     let cached_turn = tokio::spawn(async move {
         second_for_turn
-            .submit(user_turn("call the echo and cwd tools"))
+            .start_or_steer_turn(user_turn("call the echo and cwd tools"))
             .await?;
         let mut unrelated_finished_tx = Some(unrelated_finished_tx);
         let mut saw_starting = false;
@@ -593,7 +875,7 @@ async fn cached_mcp_startup_is_eager_for_root_and_lazy_for_subagents() -> anyhow
     .context("cached MCP definitions should reach inference before initialization")?;
     assert_definition(
         &cached_response,
-        &format!("Tools in the {NAMESPACE} namespace."),
+        &format!("Use the tools from {cached_process}."),
         &format!("Echo from {cached_process}."),
     );
     let second_pid = wait_for_new_pid(fs.as_ref(), &pid_file, Some(&eager_pid)).await?;
@@ -604,18 +886,29 @@ async fn cached_mcp_startup_is_eager_for_root_and_lazy_for_subagents() -> anyhow
         .context("the unrelated tool should emit its plan update")?;
 
     fixture.codex.shutdown_and_wait().await?;
-    fs.write_file(&barrier_file, b"ready".to_vec(), /*sandbox*/ None)
-        .await?;
+    fs.write_file(
+        &barrier_file,
+        b"ready".to_vec(),
+        Default::default(),
+        /*sandbox*/ None,
+    )
+    .await?;
     let expected_error = format!("MCP tool `{SERVER_NAME}/cwd` is not available to the model");
     assert_eq!(cached_turn.await??, second_process);
+    assert!(
+        binding_captures.load(Ordering::SeqCst) > 1,
+        "starting the cached server must invalidate the dormant binding"
+    );
     assert_definition(
         &cached_done_response,
         &format!("Use the tools from {second_process}."),
         &format!("Echo from {second_process}."),
     );
-    let output = cached_done_response
+    let output_item = cached_done_response
         .single_request()
-        .function_call_output_text(app_only_call_id)
+        .function_call_output(app_only_call_id);
+    let output = output_item["output"][1]["text"]
+        .as_str()
         .expect("app-only tool error should be returned to the model");
     assert!(
         output.contains(&expected_error),
@@ -657,14 +950,52 @@ async fn cached_mcp_startup_is_eager_for_root_and_lazy_for_subagents() -> anyhow
             ..StartThreadOptions::new(filtered_config)
         })
         .await?;
+    let filtered_response = mount_sse_once(
+        &responses_server,
+        responses::sse(vec![
+            responses::ev_response_created("filtered"),
+            responses::ev_assistant_message("filtered-message", "done"),
+            responses::ev_completed("filtered"),
+        ]),
+    )
+    .await;
+    filtered_thread
+        .start_or_steer_turn(user_turn("Do not use tools."))
+        .await?;
+    wait_for_event(&filtered_thread, |event| {
+        matches!(event, EventMsg::TurnComplete(_))
+    })
+    .await;
+    assert!(
+        responses::namespace_child_tool(
+            &filtered_response.single_request().body_json(),
+            NAMESPACE,
+            "cwd",
+        )
+        .is_none()
+    );
+    let (mcp_config, _) = filtered_thread
+        .current_mcp_config_and_runtime_context()
+        .await;
+    assert_eq!(
+        filtered_thread
+            .mcp_connection_statuses(&mcp_config)
+            .await
+            .get(SERVER_NAME),
+        Some(&McpServerConnectionStatus::NotStarted),
+    );
+    let result = filtered_thread
+        .call_mcp_tool(SERVER_NAME, "cwd", Some(json!({})), /*meta*/ None)
+        .await?;
+    assert_ne!(result.is_error, Some(true));
     let filtered_pid = wait_for_new_pid(fs.as_ref(), &pid_file, Some(&second_pid)).await?;
-    wait_for_mcp_server(&filtered_thread, SERVER_NAME).await?;
     filtered_thread.shutdown_and_wait().await?;
     fs.remove(
         &barrier_file,
         RemoveOptions {
             recursive: false,
             force: false,
+            follow_symlinks: true,
         },
         /*sandbox*/ None,
     )
@@ -696,7 +1027,7 @@ async fn cached_mcp_startup_is_eager_for_root_and_lazy_for_subagents() -> anyhow
     )
     .await;
     interrupted_thread
-        .submit(user_turn("Start the cached MCP tool."))
+        .start_or_steer_turn(user_turn("Start the cached MCP tool."))
         .await?;
     let interrupted_pid = wait_for_new_pid(fs.as_ref(), &pid_file, Some(&filtered_pid)).await?;
     wait_for_event(&interrupted_thread, |event| {
@@ -713,8 +1044,13 @@ async fn cached_mcp_startup_is_eager_for_root_and_lazy_for_subagents() -> anyhow
         matches!(event, EventMsg::TurnAborted(_))
     })
     .await;
-    fs.write_file(&barrier_file, b"ready".to_vec(), /*sandbox*/ None)
-        .await?;
+    fs.write_file(
+        &barrier_file,
+        b"ready".to_vec(),
+        Default::default(),
+        /*sandbox*/ None,
+    )
+    .await?;
     tokio::time::timeout(
         Duration::from_secs(2),
         wait_for_event(&interrupted_thread, |event| {
@@ -752,7 +1088,7 @@ async fn cached_mcp_startup_is_eager_for_root_and_lazy_for_subagents() -> anyhow
     )
     .await;
     interrupted_thread
-        .submit(user_turn("Retry the cached MCP tool."))
+        .start_or_steer_turn(user_turn("Retry the cached MCP tool."))
         .await?;
     wait_for_event(&interrupted_thread, |event| {
         matches!(event, EventMsg::TurnComplete(_))

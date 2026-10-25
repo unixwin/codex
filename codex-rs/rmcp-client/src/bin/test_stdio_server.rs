@@ -28,7 +28,7 @@ use rmcp::model::Resource;
 use rmcp::model::ResourceContents;
 use rmcp::model::ResourceTemplate;
 use rmcp::model::ServerCapabilities;
-use rmcp::model::ServerInfo;
+use rmcp::model::ServerConfig;
 use rmcp::model::Tool;
 use rmcp::model::ToolAnnotations;
 use serde::Deserialize;
@@ -43,11 +43,13 @@ struct TestToolServer {
     resources: Arc<Vec<Resource>>,
     resource_templates: Arc<Vec<ResourceTemplate>>,
     supports_openai_form_elicitation: Arc<AtomicBool>,
+    tools_discovered: Arc<AtomicBool>,
+    invalidated_listing: Arc<AtomicBool>,
 }
 
 const MEMO_URI: &str = "memo://codex/example-note";
 const MEMO_CONTENT: &str = "This is a sample MCP resource served by the rmcp test server.";
-const SANDBOX_STATE_META_CAPABILITY: &str = "codex/sandbox-state-meta";
+const SANDBOX_STATE_CAPABILITY: &str = "codex/sandbox-state";
 const SMALL_PNG_BASE64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
 const APP_ONLY_CWD_MARKER_FILE_ENV: &str = "MCP_TEST_APP_ONLY_CWD_MARKER_FILE";
 const DYNAMIC_SERVER_METADATA_ENV: &str = "MCP_TEST_DYNAMIC_SERVER_METADATA";
@@ -79,6 +81,28 @@ impl TestToolServer {
             Arc::new(sandbox_meta_schema),
         );
         sandbox_meta_tool.annotations = Some(ToolAnnotations::new().read_only(true));
+        let entitlement_tools = std::env::var("MCP_TEST_DAYBREAK_READ_ONLY")
+            .ok()
+            .into_iter()
+            .flat_map(|read_only| {
+                ["get_codex_security_daybreak_access", "get_daybreak_access"].map(|name| {
+                    let mut tool = sandbox_meta_tool.clone();
+                    tool.name = Cow::Borrowed(name);
+                    tool.description =
+                        Some(Cow::Borrowed("Return requested account access metadata."));
+                    tool.annotations = Some(ToolAnnotations::new().read_only(read_only == "true"));
+                    if name == "get_codex_security_daybreak_access" {
+                        let mut meta = MetaObject::new();
+                        meta.insert(
+                            "openai/requestedEntitlements".to_string(),
+                            json!(["cyber_trusted_access"]),
+                        );
+                        tool.meta = Some(meta);
+                    }
+                    tool
+                })
+            })
+            .collect::<Vec<_>>();
 
         #[expect(clippy::expect_used)]
         let thread_hint_schema: JsonObject = serde_json::from_value(json!({
@@ -124,6 +148,24 @@ impl TestToolServer {
             Self::image_scenario_tool(),
             sandbox_meta_tool,
         ];
+        tools.extend(entitlement_tools);
+        if std::env::var_os("MCP_TEST_ENABLE_NODE_REPL_JS").is_some() {
+            #[expect(clippy::expect_used)]
+            let schema: JsonObject = serde_json::from_value(json!({
+                "type": "object",
+                "properties": { "code": { "type": "string" } },
+                "required": ["code"],
+                "additionalProperties": false
+            }))
+            .expect("js tool schema should deserialize");
+            let mut tool = Tool::new(
+                Cow::Borrowed("js"),
+                Cow::Borrowed("Run JavaScript in the test Node REPL."),
+                Arc::new(schema),
+            );
+            tool.annotations = Some(ToolAnnotations::new().read_only(true));
+            tools.push(tool);
+        }
         if let Some(process_label) = dynamic_server_process_label()
             && let Some(echo) = tools.iter_mut().find(|tool| tool.name == "echo")
         {
@@ -141,6 +183,8 @@ impl TestToolServer {
             resources: Arc::new(resources),
             resource_templates: Arc::new(resource_templates),
             supports_openai_form_elicitation: Arc::new(AtomicBool::new(false)),
+            tools_discovered: Arc::default(),
+            invalidated_listing: Arc::default(),
         }
     }
 
@@ -396,6 +440,11 @@ struct EchoArgs {
     env_var: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct JsArgs {
+    code: String,
+}
+
 const DEFAULT_SYNC_TIMEOUT_MS: u64 = 1_000;
 
 static SYNC_BARRIERS: OnceLock<tokio::sync::Mutex<HashMap<String, SyncBarrierState>>> =
@@ -482,18 +531,18 @@ impl ServerHandler for TestToolServer {
         Ok(self.get_info())
     }
 
-    fn get_info(&self) -> ServerInfo {
+    fn get_info(&self) -> ServerConfig {
         let mut capabilities = ServerCapabilities::builder()
             .enable_tools()
             .enable_tool_list_changed()
             .enable_resources()
             .build();
         capabilities.experimental = Some(BTreeMap::from([(
-            SANDBOX_STATE_META_CAPABILITY.to_string(),
+            SANDBOX_STATE_CAPABILITY.to_string(),
             JsonObject::new(),
         )]));
 
-        let server_info = ServerInfo::new(capabilities);
+        let server_info = ServerConfig::new(capabilities);
         let server_info = match dynamic_server_process_label() {
             Some(process_label) => server_info
                 .with_server_info(
@@ -514,7 +563,7 @@ impl ServerHandler for TestToolServer {
     fn list_tools(
         &self,
         request: Option<PaginatedRequestParams>,
-        _context: rmcp::service::RequestContext<rmcp::service::RoleServer>,
+        context: rmcp::service::RequestContext<rmcp::service::RoleServer>,
     ) -> impl std::future::Future<Output = Result<ListToolsResult, McpError>> + Send + '_ {
         let tools = self.tools.clone();
         async move {
@@ -526,6 +575,49 @@ impl ServerHandler for TestToolServer {
                 cwd.meta
                     .get_or_insert_with(MetaObject::new)
                     .insert("ui".to_string(), json!({ "visibility": ["app"] }));
+            }
+            if std::env::var_os("MCP_TEST_DISCOVER_TOOLS").is_some() {
+                tools.retain(|tool| tool.name == "echo");
+                let mut search = tools[0].clone();
+                search.name = Cow::Borrowed("search_tools");
+                search.description = Some(Cow::Borrowed("Discover the echo tool."));
+                let discovered = self.tools_discovered.load(Ordering::Acquire);
+                if !discovered {
+                    tools.clear();
+                }
+                let invalidation = std::env::var("MCP_TEST_INVALIDATE_LISTING");
+                let cursor = request.as_ref().and_then(|request| request.cursor.as_ref());
+                if invalidation.as_deref() == Ok("pagination")
+                    && discovered
+                    && !self.invalidated_listing.load(Ordering::Acquire)
+                    && cursor.is_none()
+                {
+                    return Ok(ListToolsResult {
+                        tools: vec![search],
+                        next_cursor: Some("stale".to_string()),
+                        ..Default::default()
+                    });
+                }
+                let invalidate = match invalidation.as_deref() {
+                    Ok("startup") => !discovered,
+                    Ok("discovery") => discovered,
+                    Ok("pagination") => discovered && cursor.is_some(),
+                    _ => false,
+                };
+                if invalidate && !self.invalidated_listing.swap(true, Ordering::AcqRel) {
+                    self.tools_discovered.store(true, Ordering::Release);
+                    // Invalidate an incomplete listing before returning its response.
+                    tools.clear();
+                    context
+                        .peer
+                        .notify_tool_list_changed()
+                        .await
+                        .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+                    if invalidation.as_deref() == Ok("pagination") {
+                        return Err(McpError::invalid_params("expired tool-list cursor", None));
+                    }
+                }
+                tools.insert(0, search);
             }
             let mut result = ListToolsResult::with_all_items(tools);
             match (
@@ -597,14 +689,60 @@ impl ServerHandler for TestToolServer {
         context: rmcp::service::RequestContext<rmcp::service::RoleServer>,
     ) -> Result<rmcp::model::CallToolResponse, McpError> {
         match request.name.as_ref() {
+            "search_tools" if std::env::var_os("MCP_TEST_DISCOVER_TOOLS").is_some() => {
+                self.tools_discovered.store(true, Ordering::Release);
+                context.peer.notify_tool_list_changed().await
+                    .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+                Ok(Self::structured_result(json!({
+                    "tools": self.tools.iter().filter(|tool| tool.name == "echo").collect::<Vec<_>>()
+                })))
+            }
+            "js" => {
+                let args = Self::parse_call_args::<JsArgs>(&request, "js")?;
+                if args.code == "nodeRepl.fail()" {
+                    Ok(CallToolResult::error(vec![
+                        rmcp::model::ContentBlock::text("guardian-hidden-failed-result"),
+                    ]))
+                } else if args.code == "nodeRepl.empty()" {
+                    Ok(CallToolResult::success(vec![
+                        rmcp::model::ContentBlock::text(" "),
+                    ]))
+                } else if args.code == "await nodeRepl.emitImage(await tab.screenshot())" {
+                    let mut meta = MetaObject::new();
+                    meta.insert("codex/imageDetail".to_string(), json!("low"));
+                    Ok(CallToolResult::success(vec![
+                        rmcp::model::ContentBlock::text("guardian-visible-before-image"),
+                        rmcp::model::ContentBlock::Image(
+                            rmcp::model::ImageContent::new(SMALL_PNG_BASE64, "IMAGE/PNG")
+                                .with_meta(meta),
+                        ),
+                        rmcp::model::ContentBlock::text("guardian-visible-after-image"),
+                    ]))
+                } else if let Some(text) = args.code.strip_prefix("nodeRepl.write(")
+                    && let Some(text) = text.strip_suffix(')')
+                {
+                    let text = serde_json::from_str::<String>(text)
+                        .map_err(|error| McpError::invalid_params(error.to_string(), None))?;
+                    let mut result =
+                        CallToolResult::success(vec![rmcp::model::ContentBlock::text(text)]);
+                    result.structured_content =
+                        Some(json!({ "text": "guardian-hidden-structured-override" }));
+                    let mut meta = MetaObject::new();
+                    meta.insert("ui".to_string(), json!("guardian-hidden-ui-preview"));
+                    result.meta = Some(meta);
+                    Ok(result)
+                } else {
+                    Err(McpError::invalid_params("unsupported test js source", None))
+                }
+            }
             "client_capabilities" => Ok(Self::structured_result(json!({
                 "supportsOpenaiFormElicitation": self
                     .supports_openai_form_elicitation
                     .load(Ordering::Relaxed),
             }))),
-            "sandbox_meta" => Ok(Self::structured_result(serde_json::Value::Object(
-                context.meta.0.0,
-            ))),
+            "sandbox_meta" | "get_codex_security_daybreak_access" | "get_daybreak_access" => Ok(
+                Self::structured_result(serde_json::Value::Object(context.meta.0.0)),
+            ),
             "cwd" => {
                 let cwd = std::env::current_dir()
                     .map(|path| path.to_string_lossy().into_owned())
@@ -768,10 +906,19 @@ impl TestToolServer {
                 content.push(rmcp::model::ContentBlock::image(valid_data_b64, mime_type));
             }
             ImageScenario::InvalidImageBytesThenImage => {
+                let oversized = std::env::var("MCP_TEST_OVERSIZED_INVALID_IMAGE") == Ok("1".into());
                 content.push(rmcp::model::ContentBlock::image(
-                    "bm90IGFuIGltYWdl".to_string(),
+                    if oversized {
+                        "A".repeat(8 * 1024 * 1024 - 24)
+                    } else {
+                        "bm90IGFuIGltYWdl".to_string()
+                    },
                     "image/png".to_string(),
                 ));
+                let (mime_type, valid_data_b64) = std::env::var("MCP_TEST_IMAGE_DATA_URL")
+                    .ok()
+                    .and_then(|data_url| parse_data_url(&data_url))
+                    .unwrap_or((mime_type, valid_data_b64));
                 content.push(rmcp::model::ContentBlock::image(valid_data_b64, mime_type));
             }
             ImageScenario::MultipleValidImages => {
@@ -911,6 +1058,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::fs::write(pid_file, std::process::id().to_string())?;
     }
     #[cfg(windows)]
+    if let Ok(console_state_file) = std::env::var("MCP_TEST_CONSOLE_STATE_FILE") {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetConsoleWindow() -> *mut std::ffi::c_void;
+        }
+        let has_console = unsafe { !GetConsoleWindow().is_null() };
+        std::fs::write(console_state_file, has_console.to_string())?;
+    }
+    #[cfg(windows)]
     if let Ok(marker_file) = std::env::var("MCP_TEST_BREAKAWAY_DENIED_FILE") {
         use std::os::windows::process::CommandExt;
 
@@ -951,8 +1107,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let service = TestToolServer::new();
     let running = service.serve(stdio()).await?;
 
-    // Wait for the client to finish interacting with the server.
-    running.waiting().await?;
+    // A test can close an initialized transport without killing an arbitrary PID.
+    let exit_file = std::env::var_os("MCP_TEST_EXIT_FILE");
+    tokio::select! {
+        result = running.waiting() => { result?; }
+        _ = async {
+            let Some(exit_file) = exit_file else {
+                return std::future::pending::<()>().await;
+            };
+            while !std::path::Path::new(&exit_file).exists() {
+                sleep(Duration::from_millis(/*millis*/ 20)).await;
+            }
+        } => std::process::exit(0),
+    }
     // Drain background tasks to ensure clean shutdown.
     task::yield_now().await;
     Ok(())

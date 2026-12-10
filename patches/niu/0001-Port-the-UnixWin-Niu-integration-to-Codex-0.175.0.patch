@@ -1,0 +1,2880 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: caomengxuan666 <2507560089@qq.com>
+Date: Thu, 10 Dec 2026 22:58:14 +0800
+Subject: [PATCH] Port the UnixWin Niu integration to Codex 0.175.0
+
+---
+ .github/workflows/niu-codex-npm-release.yml   | 332 ++++++++++++++++++
+ .github/workflows/niu-codex-windows-build.yml | 179 ++++++++++
+ .github/workflows/niu-patch-guard.yml         |  79 +++++
+ README-niu.md                                 |  38 ++
+ README.md                                     |  20 ++
+ RELEASE.md                                    | 164 +++++++++
+ codex-cli/bin/codex.js                        |  34 +-
+ codex-cli/package.json                        |   4 +-
+ codex-cli/scripts/README.md                   |   2 +-
+ codex-cli/scripts/build_npm_package.py        |  26 +-
+ .../src/protocol/v2/environment.rs            |   2 +-
+ codex-rs/apply-patch/src/invocation.rs        |  11 +
+ codex-rs/cli/src/debug_sandbox.rs             |   1 +
+ .../src/command_canonicalization_tests.rs     |  19 +
+ codex-rs/core/src/exec.rs                     |   1 +
+ codex-rs/core/src/exec_policy.rs              |  10 +
+ codex-rs/core/src/exec_policy_tests.rs        |   7 +
+ .../core/src/hook_environment_executor.rs     |   2 +-
+ codex-rs/core/src/session/tests.rs            |  12 +-
+ codex-rs/core/src/shell.rs                    |  31 ++
+ codex-rs/core/src/shell_snapshot.rs           |  13 +-
+ codex-rs/core/src/shell_snapshot_tests.rs     |  10 +
+ codex-rs/core/src/shell_tests.rs              |  13 +
+ .../core/src/tools/handlers/shell_spec.rs     |   1 +
+ .../core/src/tools/runtimes/unified_exec.rs   |   2 +-
+ codex-rs/docs/niu-first-class-shell-plan.md   |  46 +++
+ codex-rs/exec-server-protocol/src/protocol.rs |   2 +-
+ codex-rs/exec-server/src/shell_snapshot.rs    |   2 +-
+ .../exec-server/src/shell_snapshot_file.rs    |   2 +-
+ codex-rs/sandboxing/src/manager.rs            |  25 +-
+ codex-rs/sandboxing/src/manager_tests.rs      |  13 +
+ codex-rs/sandboxing/src/spawn.rs              |   1 +
+ codex-rs/shell-command/src/bash.rs            |  61 +++-
+ .../command_safety/is_dangerous_command.rs    |   9 +
+ codex-rs/shell-command/src/parse_command.rs   |  15 +
+ codex-rs/shell-command/src/shell_detect.rs    |  72 +++-
+ .../src/shell_snapshot_capture.rs             |   2 +-
+ .../src/shell_snapshot_exports.rs             |   2 +-
+ codex-rs/shell-command/src/startup.rs         |   2 +-
+ .../windows-sandbox-rs/src/elevated_impl.rs   |   4 +
+ codex-rs/windows-sandbox-rs/src/identity.rs   |   6 +-
+ codex-rs/windows-sandbox-rs/src/spawn_prep.rs |   2 +
+ .../src/unified_exec/backends/elevated.rs     |   6 +
+ .../unified_exec/backends/elevated_tests.rs   |   7 +-
+ .../src/unified_exec/mod.rs                   |   4 +
+ .../src/unified_exec/tests.rs                 |   3 +
+ codex-rs/windows-sandbox-rs/src/wrapper.rs    |  16 +
+ .../windows-sandbox-rs/src/wrapper_tests.rs   |   6 +
+ scripts/niu/sync-upstream.sh                  | 231 ++++++++++++
+ scripts/niu/update-wpm-index.ps1              | 142 ++++++++
+ scripts/niu/verify-npm-package.sh             | 163 +++++++++
+ 51 files changed, 1804 insertions(+), 53 deletions(-)
+ create mode 100644 .github/workflows/niu-codex-npm-release.yml
+ create mode 100644 .github/workflows/niu-codex-windows-build.yml
+ create mode 100644 .github/workflows/niu-patch-guard.yml
+ create mode 100644 README-niu.md
+ create mode 100644 RELEASE.md
+ create mode 100644 codex-rs/docs/niu-first-class-shell-plan.md
+ create mode 100755 scripts/niu/sync-upstream.sh
+ create mode 100644 scripts/niu/update-wpm-index.ps1
+ create mode 100755 scripts/niu/verify-npm-package.sh
+
+diff --git a/.github/workflows/niu-codex-npm-release.yml b/.github/workflows/niu-codex-npm-release.yml
+new file mode 100644
+index 00000000000..6097e7ff24a
+--- /dev/null
++++ b/.github/workflows/niu-codex-npm-release.yml
+@@ -0,0 +1,332 @@
++name: niu-codex-npm-release
++
++# Builds the release artifacts for the @unixwin/codex npm packages from a pinned
++# commit, using upstream's own package builder so the layout matches
++# codex-rs/scripts/codex_package/layout.py exactly.
++#
++# Why CI and not a local build: the version string is compiled in
++# (CARGO_PKG_VERSION), so npm metadata and `codex --version` only agree if the
++# binaries are built from the same revision that carries the bumped
++# [workspace.package].version. Building 300 MB of Rust locally makes that easy
++# to get wrong.
++#
++# Caching: the codex-cli release build is ~59 minutes cold on a windows-latest
++# runner. The cargo home and the compiled dependency artifacts under
++# `codex-rs/target/release` are restored with actions/cache and saved explicitly
++# with `if: always()`, because actions/cache's own post step only saves on job
++# success and the package/verify/publish steps at the end of this job fail on
++# their own. Do not cache `target/` as a whole: only the release dependency
++# directories are used, and a whole-target entry competes with the Bazel caches
++# for the same 10 GB repo budget.
++#
++# Publish order matters. The meta package ships only bin/codex.js; its binaries
++# arrive through optionalDependencies as `npm:@unixwin/codex@<version>-win32-x64`.
++# Publish the platform package first, or the meta package installs into a
++# "missing optional dependency" error.
++#
++# Setup: the repository needs two secrets before running with publish=true.
++#   NPM_TOKEN         - an npm automation token with publish rights on the
++#                       @unixwin scope (the org exists; the token must be able
++#                       to publish there).
++#   WPM_SOURCE_TOKEN  - a token with `repo` on unixwin/wpm-source, used to open
++#                       and merge the index pull request. Without it the index
++#                       step warns and skips, and `wpm install codex` keeps
++#                       pointing at the previous release.
++
++on:
++  workflow_dispatch:
++    inputs:
++      publish:
++        description: "Publish to npm (requires the NPM_TOKEN secret)"
++        type: boolean
++        default: false
++      npm_tag:
++        description: "dist-tag for the meta package"
++        type: string
++        default: "latest"
++
++# `contents: write` is what lets the release step attach the package zip
++# and update the release; the default token is read-only, which failed
++# the first publish run.
++permissions:
++  contents: write
++
++jobs:
++  release:
++    name: Build, package, and optionally publish
++    runs-on: windows-latest
++    timeout-minutes: 360
++    # A cold build occupies a runner for about an hour. Never run two release
++    # builds at once: they compete for the same cache entries and can publish
++    # the same version twice.
++    concurrency:
++      group: niu-codex-npm-release
++      cancel-in-progress: false
++    env:
++      # Incremental artifacts are useless across CI jobs and only inflate the cache.
++      CARGO_INCREMENTAL: "0"
++    steps:
++      - uses: actions/checkout@v4
++
++      - uses: dtolnay/rust-toolchain@1.95.0
++        with:
++          targets: x86_64-pc-windows-msvc
++
++      # Cache keys cover what changes the *dependency* build: the lockfile, the
++      # toolchain and the rustflags in .cargo/config.toml. Source changes must not
++      # be part of the key, so that a new commit still hits this cache -- cargo's
++      # own fingerprints decide what to rebuild from it.
++      - name: Compute cache key
++        id: cachekey
++        shell: bash
++        run: |
++          set -euo pipefail
++          echo "hash=$(cat codex-rs/Cargo.lock codex-rs/rust-toolchain.toml codex-rs/.cargo/config.toml | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
++
++      - name: Restore cargo home cache
++        id: cargo_home_restore
++        uses: actions/cache/restore@v4
++        with:
++          path: |
++            ~/.cargo/registry/index/
++            ~/.cargo/registry/cache/
++            ~/.cargo/git/db/
++          key: cargo-home-windows-x64-${{ steps.cachekey.outputs.hash }}
++          restore-keys: |
++            cargo-home-windows-x64-
++
++      # Cache the compiled dependency artifacts directly. Read the two exclusions
++      # before adding paths:
++      #
++      # - Do NOT cache target/release/build. Restoring a build script's OUT_DIR
++      #   alongside a fresh checkout left the v8 crate unable to find its
++      #   `rusty_v8` static library, and the whole build died at the link
++      #   (run 39022901124). Build scripts are cheap; let them re-run.
++      # - Do NOT wrap rustc with sccache. It was measurably worse: sccache hashes
++      #   the whole thin-LTO input set and stores the ~300 MB codex-cli output,
++      #   so its overhead lands on the longest single step (measured 2026-10-17:
++      #   115+ minutes unfinished against 68 minutes without it).
++      #
++      # The key carries a version so a cache written by an earlier set of paths
++      # can never be restored.
++      - name: Restore build cache
++        id: build_cache_restore
++        uses: actions/cache/restore@v4
++        with:
++          path: |
++            codex-rs/target/release/deps
++            codex-rs/target/release/.fingerprint
++          key: build-windows-x64-v2-${{ steps.cachekey.outputs.hash }}
++          restore-keys: |
++            build-windows-x64-v2-
++
++      - uses: actions/setup-node@v4
++        with:
++          node-version: 22
++          registry-url: "https://registry.npmjs.org"
++
++      - name: Read and guard the release version
++        id: version
++        shell: bash
++        run: |
++          set -euo pipefail
++          version="$(grep -m1 '^version' codex-rs/Cargo.toml | sed -E 's/version *= *"([^"]+)".*/\1/')"
++          echo "version=$version" >> "$GITHUB_OUTPUT"
++          echo "Cargo.toml version: $version"
++          # 0.0.0 is DEV_BUILD_VERSION_SENTINEL in windows-sandbox-rs: it selects a
++          # mtime-based helper suffix and marks an unreleased tree. Refuse to ship it.
++          if [ "$version" = "0.0.0" ]; then
++            echo "::error::codex-rs/Cargo.toml still carries the 0.0.0 dev sentinel. Bump it in the release commit."
++            exit 1
++          fi
++
++      # v8's build script creates a directory symlink under target/, which needs
++      # Developer Mode or an elevated shell on Windows, and would otherwise run a
++      # binding generator that wants libclang. Upstream ships prebuilt v8 static
++      # libraries and pre-generated bindings for each target; this in-repo action
++      # downloads and checksums them and exports RUSTY_V8_ARCHIVE and
++      # RUSTY_V8_SRC_BINDING_PATH, which skips both problems.
++      - name: Configure prebuilt rusty_v8
++        uses: ./.github/actions/setup-rusty-v8
++        with:
++          target: x86_64-pc-windows-msvc
++
++      # Build without --target so artifacts land in codex-rs/target/release,
++      # which is where the package builder looks by default on this host.
++      #
++      # One cargo invocation for every binary, matching upstream's
++      # rust-release-windows.yml. Three separate invocations re-unified features
++      # per call, so shared crates were compiled two or three times (~10 min of
++      # the old 68-minute build step).
++      # Three separate invocations, deliberately. Merging them into one was tried
++      # and reverted: a single invocation unifies the feature sets of all three
++      # packages, so shared dependencies rebuild with the union of those features
++      # and the final codex-cli unit grows. Measured 2026-10-17: 82m07s merged
++      # against 68m for the three separate builds.
++      #
++      # Each invocation overwrites target/cargo-timings/cargo-timing.html, so keep
++      # a copy per invocation; the copies are uploaded for comparison.
++      - name: Build the release binaries
++        id: build
++        working-directory: codex-rs
++        shell: bash
++        run: |
++          set -euo pipefail
++          timings=target/cargo-timings
++          cargo build --release --timings --package codex-cli --bin codex
++          cp "$timings/cargo-timing.html" "$timings/timings-1-codex-cli.html"
++          cargo build --release --timings --package codex-windows-sandbox --bins
++          cp "$timings/cargo-timing.html" "$timings/timings-2-sandbox.html"
++          cargo build --release --timings --package codex-code-mode-host --package codex-exec-server-cli --bin codex-code-mode-host --bin codex-exec-server
++          cp "$timings/cargo-timing.html" "$timings/timings-3-code-mode-host.html"
++
++      # --timings writes the per-unit breakdown to
++      # target/cargo-timings/cargo-timing.html. The repo's own release workflow
++      # uploads the same file, and it is the only way to separate compile time
++      # from link time here without guessing. Costs one artifact.
++      - name: Upload Cargo timings
++        if: always() && !cancelled()
++        uses: actions/upload-artifact@v4
++        with:
++          name: cargo-timings-niu-windows-x64
++          # One copy per cargo invocation; cargo may write these under the target
++          # triple directory, so glob for it.
++          path: codex-rs/target/**/cargo-timings/*.html
++          if-no-files-found: warn
++
++      - name: Save cargo home cache
++        if: always() && !cancelled() && steps.cargo_home_restore.outputs.cache-hit != 'true'
++        continue-on-error: true
++        uses: actions/cache/save@v4
++        with:
++          path: |
++            ~/.cargo/registry/index/
++            ~/.cargo/registry/cache/
++            ~/.cargo/git/db/
++          key: cargo-home-windows-x64-${{ steps.cachekey.outputs.hash }}
++
++      # Save only after a successful build, and only on a miss. Saving a partial
++      # dependency tree under the lockfile key would make it permanent: an exact
++      # key can never be overwritten, so the cache would stay incomplete for the
++      # life of that lockfile.
++      - name: Save build cache
++        if: always() && !cancelled() && steps.build.outcome == 'success' && steps.build_cache_restore.outputs.cache-hit != 'true'
++        continue-on-error: true
++        uses: actions/cache/save@v4
++        with:
++          path: |
++            codex-rs/target/release/deps
++            codex-rs/target/release/.fingerprint
++          key: build-windows-x64-v2-${{ steps.cachekey.outputs.hash }}
++
++      - name: Assemble the canonical package directory and the release zip
++        id: assemble
++        shell: bash
++        run: |
++          CODEX_REPO_ROOT="$GITHUB_WORKSPACE" python scripts/build_codex_package.py \
++            --target x86_64-pc-windows-msvc \
++            --variant codex \
++            --cargo-profile release \
++            --package-dir "$RUNNER_TEMP/vendor/x86_64-pc-windows-msvc" \
++            --archive-output "$RUNNER_TEMP/niu-codex-${{ steps.version.outputs.version }}-windows-x86_64.zip" \
++            --entrypoint-bin "codex-rs/target/release/codex.exe" \
++            --exec-server-bin "codex-rs/target/release/codex-exec-server.exe" \
++            --code-mode-host-bin "codex-rs/target/release/codex-code-mode-host.exe" \
++            --codex-command-runner-bin "codex-rs/target/release/codex-command-runner.exe" \
++            --codex-windows-sandbox-setup-bin "codex-rs/target/release/codex-windows-sandbox-setup.exe" \
++            --force
++          # --rg-bin is omitted on purpose: the builder fetches its pinned ripgrep.
++
++      - name: Stage and verify the npm packages
++        shell: bash
++        run: |
++          sh scripts/niu/verify-npm-package.sh \
++            "${{ steps.version.outputs.version }}" \
++            "$RUNNER_TEMP/vendor" \
++            "$RUNNER_TEMP/npm"
++
++      # Runs even when verification fails: the packaged zip is the expensive
++      # part of this job and must stay downloadable for inspection or for a
++      # publish that is retried without a rebuild. Guarded on the assemble step
++      # rather than the build step so a failed build does not report a
++      # misleading "no files found" error here.
++      - name: Upload artifacts
++        if: always() && !cancelled() && steps.assemble.outcome == 'success'
++        uses: actions/upload-artifact@v4
++        with:
++          name: niu-codex-${{ steps.version.outputs.version }}
++          if-no-files-found: error
++          path: |
++            ${{ runner.temp }}/niu-codex-*.zip
++            ${{ runner.temp }}/npm/*.tgz
++
++      - name: Publish to npm
++        if: ${{ inputs.publish }}
++        shell: bash
++        env:
++          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
++        run: |
++          set -euo pipefail
++          version="${{ steps.version.outputs.version }}"
++          platform="$(ls "$RUNNER_TEMP"/npm/unixwin-codex-"$version"-win32-x64.tgz)"
++          meta="$(ls "$RUNNER_TEMP"/npm/unixwin-codex-"$version".tgz)"
++          # Platform first: the meta package depends on it.
++          npm publish "$platform" --tag win32-x64 --access public
++          npm publish "$meta" --tag "${{ inputs.npm_tag }}" --access public
++          echo "published @unixwin/codex@$version (platform: win32-x64, meta tag: ${{ inputs.npm_tag }})"
++
++      # The wpm index points at this asset, so it has to exist in a release -
++      # workflow artifacts need auth and expire.
++      - name: Attach the package zip to a release
++        if: ${{ inputs.publish }}
++        uses: softprops/action-gh-release@v2
++        with:
++          tag_name: codex-v${{ steps.version.outputs.version }}
++          name: "Codex ${{ steps.version.outputs.version }} (windows x64)"
++          prerelease: true
++          files: ${{ runner.temp }}/niu-codex-*.zip
++
++      # Same shape as the WinuxCmd release: rewrite the package entry in
++      # unixwin/wpm-source and let the PR merge itself. Warnings, not failures,
++      # when the token is absent - a missing index update must not invalidate an
++      # otherwise good npm release.
++      - name: Update the WPM package index
++        if: ${{ inputs.publish }}
++        shell: bash
++        env:
++          GH_TOKEN: ${{ secrets.WPM_SOURCE_TOKEN }}
++          VERSION: ${{ steps.version.outputs.version }}
++        run: |
++          set -euo pipefail
++          if [ -z "${GH_TOKEN:-}" ]; then
++            echo "::warning::WPM_SOURCE_TOKEN is not configured; the wpm index keeps pointing at the previous release"
++            exit 0
++          fi
++          zip="$(ls "$RUNNER_TEMP"/niu-codex-"$VERSION"-windows-x86_64.zip)"
++          rm -rf "$RUNNER_TEMP/wpm-source"
++          git clone --depth 1 "https://x-access-token:${GH_TOKEN}@github.com/unixwin/wpm-source.git" "$RUNNER_TEMP/wpm-source"
++          pwsh -NoProfile -File scripts/niu/update-wpm-index.ps1 \
++            -IndexPath "$RUNNER_TEMP/wpm-source/index.json" \
++            -Version "$VERSION" \
++            -ZipPath "$zip" \
++            -ReleaseTag "codex-v${VERSION}"
++          cd "$RUNNER_TEMP/wpm-source"
++          if git diff --quiet -- index.json; then
++            echo "wpm index already matches codex ${VERSION}."
++            exit 0
++          fi
++          branch="automation/codex-${VERSION}-index"
++          title="index: codex ${VERSION}"
++          body="Automated update from unixwin/codex ${VERSION} (asset: $(basename "$zip"))."
++          git config user.name "github-actions[bot]"
++          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
++          git checkout -B "$branch"
++          git add index.json
++          git commit -m "$title"
++          git push --force-with-lease origin "$branch"
++          pr_url="$(gh pr list --repo unixwin/wpm-source --head "$branch" --state open --json url --jq '.[0].url')"
++          if [ -z "$pr_url" ]; then
++            pr_url="$(gh pr create --repo unixwin/wpm-source --base main --head "$branch" --title "$title" --body "$body")"
++          fi
++          gh pr merge "$pr_url" --repo unixwin/wpm-source --squash --delete-branch ||
++            gh pr merge "$pr_url" --repo unixwin/wpm-source --squash --delete-branch --auto
+diff --git a/.github/workflows/niu-codex-windows-build.yml b/.github/workflows/niu-codex-windows-build.yml
+new file mode 100644
+index 00000000000..c0aa7f01e97
+--- /dev/null
++++ b/.github/workflows/niu-codex-windows-build.yml
+@@ -0,0 +1,179 @@
++name: niu-codex-windows-build
++
++on:
++  workflow_dispatch:
++    inputs:
++      artifact_name:
++        description: "Artifact name"
++        required: false
++        default: "niu-codex-preview-windows-x86_64"
++      release_tag:
++        description: "Optional GitHub release tag to upload the zip to"
++        required: false
++        default: ""
++
++permissions:
++  contents: write
++
++jobs:
++  build:
++    name: Build Windows x64 preview
++    runs-on: windows-latest
++    timeout-minutes: 120
++    # A cold build occupies a runner for about an hour. Never run two builds at
++    # once: they compete for the same cache entries.
++    concurrency:
++      group: niu-codex-windows-build
++      cancel-in-progress: false
++    env:
++      # Incremental artifacts are useless across CI jobs and only inflate the cache.
++      CARGO_INCREMENTAL: "0"
++    defaults:
++      run:
++        working-directory: codex-rs
++
++    steps:
++      - uses: actions/checkout@v4
++
++      - uses: dtolnay/rust-toolchain@1.95.0
++        with:
++          targets: x86_64-pc-windows-msvc
++
++      # Cache keys cover what changes the *dependency* build: the lockfile, the
++      # toolchain and the rustflags in .cargo/config.toml. Source changes must not
++      # be part of the key, so that a new commit still hits this cache -- cargo's
++      # own fingerprints decide what to rebuild from it.
++      - name: Compute cache key
++        id: cachekey
++        shell: bash
++        run: |
++          set -euo pipefail
++          echo "hash=$(cat Cargo.lock rust-toolchain.toml .cargo/config.toml | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
++
++      - name: Restore cargo home cache
++        id: cargo_home_restore
++        uses: actions/cache/restore@v4
++        with:
++          path: |
++            ~/.cargo/registry/index/
++            ~/.cargo/registry/cache/
++            ~/.cargo/git/db/
++          key: cargo-home-windows-x64-${{ steps.cachekey.outputs.hash }}
++          restore-keys: |
++            cargo-home-windows-x64-
++
++      # Cache the compiled dependency artifacts directly. Read the two exclusions
++      # before adding paths:
++      #
++      # - Do NOT cache target/.../release/build. Restoring a build script's
++      #   OUT_DIR alongside a fresh checkout left the v8 crate unable to find its
++      #   `rusty_v8` static library and the build died at the link. Build scripts
++      #   are cheap; let them re-run.
++      # - Do NOT wrap rustc with sccache; it was measurably worse because its
++      #   hashing and storing land on the long thin-LTO link.
++      #
++      # The key carries a version so a cache written by an earlier set of paths
++      # can never be restored.
++      - name: Restore build cache
++        id: build_cache_restore
++        uses: actions/cache/restore@v4
++        with:
++          path: |
++            codex-rs/target/x86_64-pc-windows-msvc/release/deps
++            codex-rs/target/x86_64-pc-windows-msvc/release/.fingerprint
++          key: build-msvc-target-windows-x64-v2-${{ steps.cachekey.outputs.hash }}
++          restore-keys: |
++            build-msvc-target-windows-x64-v2-
++
++      # Two separate invocations, deliberately: one invocation unifies the feature
++      # sets of both packages and the shared dependency build grows with it.
++      # --timings writes the per-unit breakdown so compile time can be told apart
++      # from link time; each invocation overwrites the file, so keep a copy.
++      - name: Build Codex CLI and sandbox helpers
++        id: build
++        shell: pwsh
++        run: |
++          $timings = "target/cargo-timings"
++          cargo build --target x86_64-pc-windows-msvc --release --timings --package codex-cli --bin codex
++          Copy-Item "$timings/cargo-timing.html" "$timings/timings-1-codex-cli.html"
++          cargo build --target x86_64-pc-windows-msvc --release --timings --package codex-windows-sandbox --bins
++          Copy-Item "$timings/cargo-timing.html" "$timings/timings-2-sandbox.html"
++          cargo build --target x86_64-pc-windows-msvc --release --timings --package codex-code-mode-host --package codex-exec-server-cli --bin codex-code-mode-host --bin codex-exec-server
++          Copy-Item "$timings/cargo-timing.html" "$timings/timings-3-runtime-helpers.html"
++
++      - name: Upload Cargo timings
++        if: always() && !cancelled()
++        uses: actions/upload-artifact@v4
++        with:
++          name: cargo-timings-niu-windows-x64-preview
++          # uses: steps resolve from the repo root, not from the job's
++          # defaults.run.working-directory. cargo may write these under the target
++          # triple directory, so glob for it.
++          path: codex-rs/target/**/cargo-timings/*.html
++          if-no-files-found: warn
++
++      - name: Save cargo home cache
++        if: always() && !cancelled() && steps.cargo_home_restore.outputs.cache-hit != 'true'
++        continue-on-error: true
++        uses: actions/cache/save@v4
++        with:
++          path: |
++            ~/.cargo/registry/index/
++            ~/.cargo/registry/cache/
++            ~/.cargo/git/db/
++          key: cargo-home-windows-x64-${{ steps.cachekey.outputs.hash }}
++
++      # Save only after a successful build, and only on a miss. Saving a partial
++      # dependency tree under the lockfile key would make it permanent: an exact
++      # key can never be overwritten, so the cache would stay incomplete for the
++      # life of that lockfile.
++      - name: Save build cache
++        if: always() && !cancelled() && steps.build.outcome == 'success' && steps.build_cache_restore.outputs.cache-hit != 'true'
++        continue-on-error: true
++        uses: actions/cache/save@v4
++        with:
++          path: |
++            codex-rs/target/x86_64-pc-windows-msvc/release/deps
++            codex-rs/target/x86_64-pc-windows-msvc/release/.fingerprint
++          key: build-msvc-target-windows-x64-v2-${{ steps.cachekey.outputs.hash }}
++
++      - name: Stage zip
++        shell: pwsh
++        run: |
++          $ErrorActionPreference = "Stop"
++          $artifactName = "${{ inputs.artifact_name }}"
++          $releaseDir = Join-Path $env:GITHUB_WORKSPACE "codex-rs\target\x86_64-pc-windows-msvc\release"
++          $stageRoot = Join-Path $env:RUNNER_TEMP $artifactName
++          $stageDir = Join-Path $stageRoot $artifactName
++          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
++
++          Copy-Item (Join-Path $releaseDir "codex.exe") $stageDir
++          Copy-Item (Join-Path $releaseDir "codex-code-mode-host.exe") $stageDir
++          Copy-Item (Join-Path $releaseDir "codex-exec-server.exe") $stageDir
++          Copy-Item (Join-Path $releaseDir "codex-command-runner.exe") $stageDir
++          Copy-Item (Join-Path $releaseDir "codex-windows-sandbox-setup.exe") $stageDir
++          Copy-Item (Join-Path $env:GITHUB_WORKSPACE "README.md") $stageDir
++          Copy-Item (Join-Path $env:GITHUB_WORKSPACE "RELEASE.md") $stageDir
++
++          $zipPath = Join-Path $env:GITHUB_WORKSPACE "$artifactName.zip"
++          if (Test-Path $zipPath) {
++            Remove-Item $zipPath -Force
++          }
++          Compress-Archive -Path $stageDir -DestinationPath $zipPath -CompressionLevel Optimal
++          "ZIP_PATH=$zipPath" | Out-File -FilePath $env:GITHUB_ENV -Append
++
++      - name: Upload artifact
++        uses: actions/upload-artifact@v4
++        with:
++          name: ${{ inputs.artifact_name }}
++          path: ${{ env.ZIP_PATH }}
++          if-no-files-found: error
++
++      - name: Upload release asset
++        if: ${{ inputs.release_tag != '' }}
++        uses: softprops/action-gh-release@v2
++        with:
++          tag_name: ${{ inputs.release_tag }}
++          name: ${{ inputs.release_tag }}
++          prerelease: true
++          files: ${{ env.ZIP_PATH }}
+diff --git a/.github/workflows/niu-patch-guard.yml b/.github/workflows/niu-patch-guard.yml
+new file mode 100644
+index 00000000000..057a7470493
+--- /dev/null
++++ b/.github/workflows/niu-patch-guard.yml
+@@ -0,0 +1,79 @@
++name: niu-patch-guard
++
++# Checks that the fork's delta applies to its pinned OpenAI Codex release.
++#
++# Why this is a hard gate rather than a warning: part of the delta lives in
++# codex-rs/shell-command/src/command_safety/ (is_safe_command.rs,
++# is_dangerous_command.rs) and parse_command.rs. Upstream keeps adding
++# dangerous-command rules, so a fork that silently stops applying to an
++# upstream release is not just inconvenient - it can allow on the niu path what upstream
++# already blocks, or block what upstream now allows.
++#
++# The job does not build the release binary (that takes hours); it proves the
++# patch series still applies and that the touched crate still compiles.
++
++on:
++  schedule:
++    - cron: "17 4 * * *"
++  workflow_dispatch:
++  pull_request:
++    paths:
++      - "codex-rs/shell-command/**"
++      - "codex-rs/windows-sandbox-rs/**"
++      - "codex-rs/core/src/tools/**"
++      - "codex-rs/sandboxing/**"
++      - "scripts/niu/**"
++
++permissions:
++  contents: read
++
++jobs:
++  guard:
++    name: Upstream patch guard
++    runs-on: ubuntu-latest
++    timeout-minutes: 45
++    steps:
++      - uses: actions/checkout@v4
++        with:
++          # Full history: the guard needs the merge base with the upstream release.
++          fetch-depth: 0
++
++      - name: Add upstream and fetch the pinned release
++        run: |
++          set -euo pipefail
++          git remote add upstream https://github.com/openai/codex.git
++          scripts/niu/sync-upstream.sh fetch
++
++      - name: Report drift
++        run: scripts/niu/sync-upstream.sh drift || true
++
++      - name: Export the fork delta as patches
++        run: scripts/niu/sync-upstream.sh export
++
++      - name: Apply the patches to a pristine upstream checkout
++        run: scripts/niu/sync-upstream.sh check
++
++      - name: Record the upstream pin
++        run: scripts/niu/sync-upstream.sh pin
++
++      - uses: dtolnay/rust-toolchain@stable
++
++      - uses: actions/cache@v4
++        with:
++          path: |
++            ~/.cargo/registry
++            ~/.cargo/git
++            codex-rs/target
++          key: niu-guard-${{ hashFiles('codex-rs/Cargo.lock') }}
++          restore-keys: niu-guard-
++
++      - name: Compile the crates the delta touches
++        working-directory: codex-rs
++        run: cargo check -p codex-shell-command -p codex-sandboxing
++
++      - name: Upload the exported patch series
++        uses: actions/upload-artifact@v4
++        with:
++          name: niu-patches
++          path: patches/niu/
++          if-no-files-found: error
+diff --git a/README-niu.md b/README-niu.md
+new file mode 100644
+index 00000000000..5beb0fcac7e
+--- /dev/null
++++ b/README-niu.md
+@@ -0,0 +1,38 @@
++# Codex (niu build)
++
++An **unofficial Windows build** of [OpenAI Codex](https://github.com/openai/codex),
++packaged by [unixwin](https://github.com/unixwin) for the niu toolchain. It is
++the same CLI, built natively for Windows x64 with the sandbox helpers and a
++pinned ripgrep beside it.
++
++The official README — features, usage, configuration, security model — is the
++repository's [`README.md`](./README.md) and applies here unchanged. This page
++only covers what is different about this build.
++
++## Install
++
++```bash
++npm install -g @unixwin/codex
++codex --version
++```
++
++Inside the niu stack, `wpm` can install it too (see below).
++
++## What is different
++
++- **Native Windows build.** No MSYS runtime; the package is `bin/codex.exe`
++  with `codex-resources/` and `codex-path/` (a pinned `rg.exe`) beside it.
++- **Not the official distribution.** Bugs and packaging questions belong to
++  this fork, not to OpenAI. Upstream's licence (Apache-2.0) and notices are
++  unchanged; nothing here is endorsed by OpenAI.
++- **`wpm` channel.** On a machine with [WinuxCmd](https://github.com/unixwin/WinuxCmd),
++  `wpm install codex` installs the same artifact under `opt/codex/` and links
++  `codex` into the PATH entry directory. The platform builds are also published
++  as versions of this package, the same way upstream does it.
++
++## Versions
++
++Upstream releases are tracked as they are; a niu build carries the upstream
++version with no revision suffix unless the packaging itself changed. The
++`codex-v<version>` GitHub releases hold the canonical zip that both channels
++consume.
+diff --git a/README.md b/README.md
+index 06b02fced7d..283f3c0128f 100644
+--- a/README.md
++++ b/README.md
+@@ -1,3 +1,23 @@
++## Codex CLI + NiuBash
++
++This branch makes NiuBash a first-class Windows shell for Codex CLI.
++
++- Detects `niu` and `niu.exe` as a stable shell type.
++- Prefers NiuBash on Windows when it is installed, then falls back to
++  PowerShell and `cmd.exe`.
++- Runs NiuBash commands with `niu -C <script>` for profile-aware sessions
++  and `niu -c <script>` for plain non-login execution.
++- Reuses the existing bash-like parsing, safety checks, approval
++  canonicalization, and `apply_patch` interception paths.
++
++Install NiuBash from the
++[NiuBash releases page](https://github.com/caomengxuan666/dsh-niu/releases), make sure
++`niu.exe` is on `PATH`, then run Codex normally on Windows. See
++[`RELEASE.md`](RELEASE.md) for the manual release notes and asset checklist for
++this fork.
++
++---
++
+ <p align="center"><strong>Codex CLI</strong> is a coding agent from OpenAI that runs locally on your computer.
+ <p align="center">
+   <img src="https://github.com/openai/codex/blob/main/.github/codex-cli-splash.png" alt="Codex CLI splash" width="80%" />
+diff --git a/RELEASE.md b/RELEASE.md
+new file mode 100644
+index 00000000000..480d3c9200e
+--- /dev/null
++++ b/RELEASE.md
+@@ -0,0 +1,164 @@
++# NiuBash Codex Release
++
++This file is the manual release checklist for the `niu-first-class-shell`
++branch. It intentionally does not add GitHub Actions or local build automation;
++use existing release assets from the NiuBash project when publishing this fork.
++
++## Scope
++
++- Codex detects `niu` and `niu.exe` as `ShellType::Niu`.
++- Windows default shell selection prefers NiuBash when available.
++- NiuBash command execution uses `niu -C` for profile-aware shell sessions
++  and `niu -c` for plain shell sessions.
++- Bash-like command parsing, safe-command checks, dangerous-command checks,
++  approval prefix handling, and `apply_patch` interception include NiuBash.
++- Shell snapshots stay disabled for NiuBash until replay behavior is explicitly
++  supported.
++
++## Local build prerequisites
++
++Building this fork locally on Windows hits three separate walls, all of them
++environmental:
++
++1. The `v8` crate's build script creates a directory symlink under
++   `codex-rs/target/release/gn_root`. Windows grants that only with **Developer
++   Mode** enabled or from an **elevated** shell; otherwise the build fails with
++   `symlink_dir failed ... 客户端没有所需的特权 (os error 1314)`.
++2. Without pre-generated bindings it also runs a binding generator that needs
++   **libclang** on `LIBCLANG_PATH`.
++3. Building v8 from source is slow, and fetching large artifacts from GitHub is
++   slow on a proxied network.
++
++Upstream avoids 1 and 2 by shipping prebuilt v8 libraries and pre-generated
++bindings, wired up by the in-repo action `.github/actions/setup-rusty-v8`, which
++exports `RUSTY_V8_ARCHIVE` and `RUSTY_V8_SRC_BINDING_PATH`. The release workflow
++runs it; a local run can copy those exports (download the artifacts for
++`rusty-v8-v$(python .github/scripts/rusty_v8_bazel.py resolved-v8-crate-version)`
++and set both variables) and skip the symlink and libclang requirements entirely.
++
++**Practical answer: build in the workflow, not locally.** Local is still fine for
++packaging and verification (`scripts/niu/verify-npm-package.sh`), which is
++exercised against prebuilt binaries.
++
++## Manual Asset Checklist
++
++- Build the Windows x64 zip either locally or with the
++  `niu-codex-windows-build` workflow (manual dispatch).
++- Name the release and tag `niu-codex-preview-<YYYYMMDD>` and the asset
++  `niu-codex-preview-<YYYYMMDD>-windows-x86_64.zip`.
++- The zip is the canonical package directory, which
++  `scripts/build_codex_package.py` produces and validates
++  (`scripts/codex_package/layout.py` refuses to validate a package that is
++  missing any of these):
++
++  ```text
++  codex-package.json
++  bin/codex.exe
++  bin/codex-code-mode-host.exe
++  bin/codex-exec-server.exe
++  codex-resources/codex-command-runner.exe
++  codex-resources/codex-windows-sandbox-setup.exe
++  codex-path/rg.exe
++  ```
++
++  An earlier revision of this checklist listed only three executables in a flat
++  directory. That layout is incomplete: `codex-code-mode-host.exe` and
++  `codex-path/rg.exe` are required, and the sandbox helpers are looked up under
++  `codex-resources/`, not beside the entrypoint.
++- Include this repository commit SHA in the release description.
++- Smoke test on Windows with:
++
++```shell
++niu -c 'printf "niu ok\n"'
++codex --version
++```
++
++## Version
++
++`codex-rs/Cargo.toml` `[workspace.package].version` is the single source. 139
++crates inherit it, `scripts/codex_package/version.py` writes it into
++`codex-package.json`, and it is compiled into the binary, so `codex --version`
++only agrees with the npm metadata when the binaries and the version bump come
++from the same revision.
++
++Upstream keeps `0.0.0` in-tree as a dev sentinel (`windows-sandbox-rs` uses it
++to pick a mtime-based helper suffix instead of the release version). Bump it in
++the release commit; the npm workflow refuses to run while it is still `0.0.0`.
++
++Upstream's own release workflow accepts only `X.Y.Z` (published without a tag,
++i.e. `latest`) or `X.Y.Z-alpha.N` (published under `alpha`), and fails the build
++when the git tag disagrees with `Cargo.toml`. Arbitrary prerelease suffixes such
++as `X.Y.Z-niu.1` would not pass that check, and semver ranges skip prereleases,
++so fork identity belongs in the dist-tag rather than the version.
++
++## npm release (preferred)
++
++The npm path is automated and produces both the zip and the tarballs from one
++build, so the binaries, `codex-package.json`, and the npm version cannot drift
++apart:
++
++1. Bump `codex-rs/Cargo.toml` and commit.
++2. Run the `niu-codex-npm-release` workflow with `publish=false` and check the
++   artifacts. It builds the three binary sets, assembles the canonical package
++   directory, produces the zip, stages the two npm packages, and runs
++   `scripts/niu/verify-npm-package.sh`.
++3. Re-run it with `publish=true` (needs the `NPM_TOKEN` secret) to publish.
++
++Publish order is enforced by the workflow and matters: the meta package
++`@unixwin/codex` ships only `bin/codex.js`, and its binaries arrive through
++`optionalDependencies` as `npm:@unixwin/codex@<version>-win32-x64`, which npm
++installs under `node_modules/@unixwin/codex-win32-x64/`. Publishing the meta
++package first installs into a "missing optional dependency" error for everyone
++until the platform package lands.
++
++By hand, the same steps are:
++
++```shell
++python scripts/build_codex_package.py --target x86_64-pc-windows-msvc \
++  --variant codex --cargo-profile release \
++  --package-dir "$VENDOR/win32-x64" --force
++python codex-cli/scripts/build_npm_package.py --package codex-win32-x64 \
++  --vendor-src "$VENDOR" --release-version "$VERSION" --staging-dir "$STAGE/platform"
++python codex-cli/scripts/build_npm_package.py --package codex \
++  --release-version "$VERSION" --staging-dir "$STAGE/meta"
++(cd "$STAGE/platform" && npm publish *.tgz --tag win32-x64 --access public)
++(cd "$STAGE/meta" && npm publish *.tgz --tag latest --access public)
++```
++
++`--rg-bin` may be passed to the package builder to reuse a local ripgrep;
++without it the builder fetches its pinned one.
++
++The platform tarball is large (about 300 MB unpacked, 110 MB compressed) because
++`codex.exe` embeds the code-mode runtime. Upstream's equivalent is larger still
++(465 MB unpacked).
++
++## Suggested Release Body
++
++```markdown
++## Codex CLI with first-class NiuBash support
++
++This fork updates Codex on Windows to treat NiuBash as a native shell target
++instead of routing command execution through PowerShell by default.
++
++### Changes
++
++- Detect `niu` and `niu.exe` as a stable shell type.
++- Prefer NiuBash on Windows when it is installed.
++- Execute NiuBash commands with `niu -C` or `niu -c` depending on shell
++  profile requirements.
++- Apply bash-like parsing, command safety checks, approval handling, and
++  `apply_patch` interception to NiuBash commands.
++
++### Assets
++
++- `niu-codex-preview-<YYYYMMDD>-windows-x86_64.zip` — Codex CLI plus the
++  Windows sandbox helpers (`codex-command-runner.exe`,
++  `codex-windows-sandbox-setup.exe`), built from this branch.
++- The NiuBash shell runtime itself is installed separately from the
++  [NiuBash releases page](https://github.com/caomengxuan666/dsh-niu/releases).
++
++### Notes
++
++Install NiuBash first, ensure `niu.exe` is available on `PATH`, then run
++Codex normally on Windows.
++```
+diff --git a/codex-cli/bin/codex.js b/codex-cli/bin/codex.js
+index 33eb6510a2d..2a4f1df9305 100755
+--- a/codex-cli/bin/codex.js
++++ b/codex-cli/bin/codex.js
+@@ -15,12 +15,12 @@ const require = createRequire(import.meta.url);
+ const codexPackageRoot = realpathSync(path.join(__dirname, ".."));
+ 
+ const PLATFORM_PACKAGE_BY_TARGET = {
+-  "x86_64-unknown-linux-musl": "@openai/codex-linux-x64",
+-  "aarch64-unknown-linux-musl": "@openai/codex-linux-arm64",
+-  "x86_64-apple-darwin": "@openai/codex-darwin-x64",
+-  "aarch64-apple-darwin": "@openai/codex-darwin-arm64",
+-  "x86_64-pc-windows-msvc": "@openai/codex-win32-x64",
+-  "aarch64-pc-windows-msvc": "@openai/codex-win32-arm64",
++  "x86_64-unknown-linux-musl": "@unixwin/codex-linux-x64",
++  "aarch64-unknown-linux-musl": "@unixwin/codex-linux-arm64",
++  "x86_64-apple-darwin": "@unixwin/codex-darwin-x64",
++  "aarch64-apple-darwin": "@unixwin/codex-darwin-arm64",
++  "x86_64-pc-windows-msvc": "@unixwin/codex-win32-x64",
++  "aarch64-pc-windows-msvc": "@unixwin/codex-win32-arm64",
+ };
+ 
+ const { platform, arch } = process;
+@@ -99,12 +99,12 @@ function findCodexExecutable() {
+   const packageManager = detectPackageManager();
+   const updateCommand =
+     packageManager === "bun"
+-      ? "bun install -g @openai/codex@latest"
++      ? "bun install -g @unixwin/codex@latest"
+       : packageManager === "pnpm"
+-        ? "pnpm add -g @openai/codex@latest"
++        ? "pnpm add -g @unixwin/codex@latest"
+         : packageManager === "vite-plus"
+-          ? "vp install -g @openai/codex@latest"
+-          : "npm install -g @openai/codex@latest";
++          ? "vp install -g @unixwin/codex@latest"
++          : "npm install -g @unixwin/codex@latest";
+   throw new Error(
+     `Missing optional dependency ${platformPackage}. Reinstall Codex: ${updateCommand}`,
+   );
+@@ -119,7 +119,7 @@ function isPnpmOwnedCodexInstall(nodeModulesDir) {
+ 
+   try {
+     return (
+-      realpathSync(path.join(nodeModulesDir, "@openai", "codex")) ===
++      realpathSync(path.join(nodeModulesDir, "@unixwin", "codex")) ===
+       codexPackageRoot
+     );
+   } catch {
+@@ -134,24 +134,24 @@ function isVitePlusOwnedCodexInstall(packagesDir) {
+ 
+   try {
+     const metadata = JSON.parse(
+-      readFileSync(path.join(packagesDir, "@openai", "codex.json"), "utf8"),
++      readFileSync(path.join(packagesDir, "@unixwin", "codex.json"), "utf8"),
+     );
+-    if (metadata.name !== "@openai/codex") {
++    if (metadata.name !== "@unixwin/codex") {
+       return false;
+     }
+ 
+-    // Vite+ records the active global installation in packages/@openai/codex.json.
++    // Vite+ records the active global installation in packages/@unixwin/codex.json.
+     // Older installs have no ID or append a #-prefixed ID to the package name;
+     // newer installs put the ID in a subdirectory of the package prefix.
+     const installId = metadata.installId || "";
+     const installDir = installId.startsWith("#")
+-      ? path.join(packagesDir, `@openai/codex${installId}`)
+-      : path.join(packagesDir, "@openai/codex", installId);
++      ? path.join(packagesDir, `@unixwin/codex${installId}`)
++      : path.join(packagesDir, "@unixwin/codex", installId);
+     for (const nodeModulesDir of [
+       path.join(installDir, "lib", "node_modules"),
+       path.join(installDir, "node_modules"),
+     ]) {
+-      const packageRoot = path.join(nodeModulesDir, "@openai", "codex");
++      const packageRoot = path.join(nodeModulesDir, "@unixwin", "codex");
+       if (
+         existsSync(packageRoot) &&
+         realpathSync(packageRoot) === codexPackageRoot
+diff --git a/codex-cli/package.json b/codex-cli/package.json
+index 7d3a49405d1..d3ebca7f2fa 100644
+--- a/codex-cli/package.json
++++ b/codex-cli/package.json
+@@ -1,5 +1,5 @@
+ {
+-  "name": "@openai/codex",
++  "name": "@unixwin/codex",
+   "version": "0.0.0-dev",
+   "description": "Codex CLI is a coding agent from OpenAI that runs locally on your computer.",
+   "license": "Apache-2.0",
+@@ -15,7 +15,7 @@
+   ],
+   "repository": {
+     "type": "git",
+-    "url": "git+https://github.com/openai/codex.git",
++    "url": "git+https://github.com/unixwin/codex.git",
+     "directory": "codex-cli"
+   },
+   "packageManager": "pnpm@10.34.5+sha512.a4ee05f2f73658255bd6a89859c065a45c28a57daefae2c893a168ee2b73168c37b91e83e57ea67654ad03f03031746430e8bce38e362e042605fb8abc80192e"
+diff --git a/codex-cli/scripts/README.md b/codex-cli/scripts/README.md
+index e60657a387c..84496cd33bb 100644
+--- a/codex-cli/scripts/README.md
++++ b/codex-cli/scripts/README.md
+@@ -15,7 +15,7 @@ This downloads the required native package archive artifacts, hydrates `vendor/`
+ each package, and writes tarballs to `dist/npm/`.
+ 
+ When `--package codex` is provided, the staging helper builds the lightweight
+-`@openai/codex` meta package plus all platform-native `@openai/codex` variants
++`@unixwin/codex` meta package plus all platform-native `@unixwin/codex` variants
+ that are later published under platform-specific dist-tags.
+ 
+ The npm variants omit the standalone `codex-exec-server` executable and its
+diff --git a/codex-cli/scripts/build_npm_package.py b/codex-cli/scripts/build_npm_package.py
+index 7b7cd5d9554..0ea6abff680 100755
+--- a/codex-cli/scripts/build_npm_package.py
++++ b/codex-cli/scripts/build_npm_package.py
+@@ -1,5 +1,5 @@
+ #!/usr/bin/env python3
+-"""Stage and optionally package the @openai/codex npm module."""
++"""Stage and optionally package the @unixwin/codex npm module."""
+ 
+ import argparse
+ import json
+@@ -15,49 +15,49 @@ CODEX_CLI_ROOT = SCRIPT_DIR.parent
+ REPO_ROOT = CODEX_CLI_ROOT.parent
+ RESPONSES_API_PROXY_NPM_ROOT = REPO_ROOT / "codex-rs" / "responses-api-proxy" / "npm"
+ CODEX_SDK_ROOT = REPO_ROOT / "sdk" / "typescript"
+-CODEX_NPM_NAME = "@openai/codex"
++CODEX_NPM_NAME = "@unixwin/codex"
+ CODEX_PACKAGE_COMPONENT = "codex-package"
+ 
+ # `npm_name` is the local optional-dependency alias consumed by `bin/codex.js`.
+-# The underlying package published to npm is always `@openai/codex`.
++# The underlying package published to npm is always `@unixwin/codex`.
+ CODEX_PLATFORM_PACKAGES: dict[str, dict[str, str]] = {
+     "codex-linux-x64": {
+-        "npm_name": "@openai/codex-linux-x64",
++        "npm_name": "@unixwin/codex-linux-x64",
+         "npm_tag": "linux-x64",
+         "target_triple": "x86_64-unknown-linux-musl",
+         "os": "linux",
+         "cpu": "x64",
+     },
+     "codex-linux-arm64": {
+-        "npm_name": "@openai/codex-linux-arm64",
++        "npm_name": "@unixwin/codex-linux-arm64",
+         "npm_tag": "linux-arm64",
+         "target_triple": "aarch64-unknown-linux-musl",
+         "os": "linux",
+         "cpu": "arm64",
+     },
+     "codex-darwin-x64": {
+-        "npm_name": "@openai/codex-darwin-x64",
++        "npm_name": "@unixwin/codex-darwin-x64",
+         "npm_tag": "darwin-x64",
+         "target_triple": "x86_64-apple-darwin",
+         "os": "darwin",
+         "cpu": "x64",
+     },
+     "codex-darwin-arm64": {
+-        "npm_name": "@openai/codex-darwin-arm64",
++        "npm_name": "@unixwin/codex-darwin-arm64",
+         "npm_tag": "darwin-arm64",
+         "target_triple": "aarch64-apple-darwin",
+         "os": "darwin",
+         "cpu": "arm64",
+     },
+     "codex-win32-x64": {
+-        "npm_name": "@openai/codex-win32-x64",
++        "npm_name": "@unixwin/codex-win32-x64",
+         "npm_tag": "win32-x64",
+         "target_triple": "x86_64-pc-windows-msvc",
+         "os": "win32",
+         "cpu": "x64",
+     },
+     "codex-win32-arm64": {
+-        "npm_name": "@openai/codex-win32-arm64",
++        "npm_name": "@unixwin/codex-win32-arm64",
+         "npm_tag": "win32-arm64",
+         "target_triple": "aarch64-pc-windows-msvc",
+         "os": "win32",
+@@ -238,7 +238,9 @@ def stage_sources(staging_dir: Path, version: str, package: str) -> None:
+         bin_dir.mkdir(parents=True, exist_ok=True)
+         shutil.copy2(CODEX_CLI_ROOT / "bin" / "codex.js", bin_dir / "codex.js")
+ 
+-        readme_src = REPO_ROOT / "README.md"
++        readme_src = REPO_ROOT / "README-niu.md"
++        if not readme_src.exists():
++            readme_src = REPO_ROOT / "README.md"
+         if readme_src.exists():
+             shutil.copy2(readme_src, staging_dir / "README.md")
+ 
+@@ -248,7 +250,9 @@ def stage_sources(staging_dir: Path, version: str, package: str) -> None:
+         platform_npm_tag = platform_package["npm_tag"]
+         platform_version = compute_platform_package_version(version, platform_npm_tag)
+ 
+-        readme_src = REPO_ROOT / "README.md"
++        readme_src = REPO_ROOT / "README-niu.md"
++        if not readme_src.exists():
++            readme_src = REPO_ROOT / "README.md"
+         if readme_src.exists():
+             shutil.copy2(readme_src, staging_dir / "README.md")
+ 
+diff --git a/codex-rs/app-server-protocol/src/protocol/v2/environment.rs b/codex-rs/app-server-protocol/src/protocol/v2/environment.rs
+index 3794780c18b..c17ab26f376 100644
+--- a/codex-rs/app-server-protocol/src/protocol/v2/environment.rs
++++ b/codex-rs/app-server-protocol/src/protocol/v2/environment.rs
+@@ -143,7 +143,7 @@ pub enum EnvironmentStatusKind {
+ #[serde(rename_all = "camelCase")]
+ #[ts(export_to = "v2/")]
+ pub struct EnvironmentShellInfo {
+-    /// Stable shell name, for example `zsh`, `bash`, `powershell`, `sh`, or `cmd`.
++    /// Stable shell name, for example `zsh`, `bash`, `powershell`, `sh`, `cmd`, or `niu`.
+     pub name: String,
+     /// Target-native shell executable path or command name.
+     pub path: String,
+diff --git a/codex-rs/apply-patch/src/invocation.rs b/codex-rs/apply-patch/src/invocation.rs
+index dfd5f0890f8..635a5f3ab5e 100644
+--- a/codex-rs/apply-patch/src/invocation.rs
++++ b/codex-rs/apply-patch/src/invocation.rs
+@@ -63,6 +63,7 @@ fn classify_shell_name(shell: &str, convention: PathConvention) -> Option<String
+ fn classify_shell(shell: &str, flag: &str, convention: PathConvention) -> Option<ApplyPatchShell> {
+     classify_shell_name(shell, convention).and_then(|name| match name.as_str() {
+         "bash" | "zsh" | "sh" if matches!(flag, "-lc" | "-c") => Some(ApplyPatchShell::Unix),
++        "niu" if matches!(flag, "-C" | "--repl-command" | "-c") => Some(ApplyPatchShell::Unix),
+         "pwsh" | "powershell" if flag.eq_ignore_ascii_case("-command") => {
+             Some(ApplyPatchShell::PowerShell)
+         }
+@@ -431,6 +432,10 @@ mod tests {
+         strs_to_strings(&["bash", "-lc", script])
+     }
+ 
++    fn args_niu(script: &str) -> Vec<String> {
++        strs_to_strings(&["niu.exe", "-C", script])
++    }
++
+     fn args_powershell(script: &str) -> Vec<String> {
+         strs_to_strings(&["powershell.exe", "-Command", script])
+     }
+@@ -623,6 +628,12 @@ mod tests {
+         assert_match_args(args, /*expected_workdir*/ None);
+     }
+ 
++    #[tokio::test]
++    async fn test_niu_heredoc() {
++        let script = heredoc_script("cd foo && ");
++        assert_match_args(args_niu(&script), Some("foo"));
++    }
++
+     #[tokio::test]
+     async fn test_heredoc_applypatch() {
+         let args = strs_to_strings(&[
+diff --git a/codex-rs/cli/src/debug_sandbox.rs b/codex-rs/cli/src/debug_sandbox.rs
+index 7b1ca9e36fb..3269c12fc7b 100644
+--- a/codex-rs/cli/src/debug_sandbox.rs
++++ b/codex-rs/cli/src/debug_sandbox.rs
+@@ -642,6 +642,7 @@ async fn run_command_under_windows_session(
+         timeout_ms: None,
+         read_roots_override: None,
+         read_roots_include_platform_defaults: false,
++        additional_read_roots: &[],
+         write_roots_override: None,
+         deny_read_paths_override: &deny_read_paths,
+         deny_write_paths_override: empty_paths,
+diff --git a/codex-rs/core/src/command_canonicalization_tests.rs b/codex-rs/core/src/command_canonicalization_tests.rs
+index c278dedafcc..cff43286848 100644
+--- a/codex-rs/core/src/command_canonicalization_tests.rs
++++ b/codex-rs/core/src/command_canonicalization_tests.rs
+@@ -53,6 +53,25 @@ fn canonicalizes_heredoc_scripts_to_stable_script_key() {
+     );
+ }
+ 
++#[test]
++fn canonicalizes_niu_scripts_like_other_bash_like_shells() {
++    let command = vec![
++        "niu.exe".to_string(),
++        "-C".to_string(),
++        "cargo test -p codex-core".to_string(),
++    ];
++
++    assert_eq!(
++        canonicalize_command_for_approval(&command),
++        vec![
++            "cargo".to_string(),
++            "test".to_string(),
++            "-p".to_string(),
++            "codex-core".to_string(),
++        ]
++    );
++}
++
+ #[test]
+ fn canonicalizes_powershell_wrappers_to_stable_script_key() {
+     let script = "Write-Host hi";
+diff --git a/codex-rs/core/src/exec.rs b/codex-rs/core/src/exec.rs
+index 252d3de41a1..b1f9899a80d 100644
+--- a/codex-rs/core/src/exec.rs
++++ b/codex-rs/core/src/exec.rs
+@@ -684,6 +684,7 @@ async fn exec_windows_sandbox(
+                     read_roots_override: elevated_read_roots_override.as_deref(),
+                     read_roots_include_platform_defaults:
+                         elevated_read_roots_include_platform_defaults,
++                    additional_read_roots: &[],
+                     write_roots_override: elevated_write_roots_override.as_deref(),
+                     deny_read_paths_override: &additional_deny_read_paths,
+                     deny_write_paths_override: &additional_deny_write_paths,
+diff --git a/codex-rs/core/src/exec_policy.rs b/codex-rs/core/src/exec_policy.rs
+index 3cf2451ad35..9fba542e290 100644
+--- a/codex-rs/core/src/exec_policy.rs
++++ b/codex-rs/core/src/exec_policy.rs
+@@ -150,6 +150,16 @@ pub(crate) static BANNED_PREFIX_SUGGESTIONS: &[&[&str]] = &[
+     &["zsh"],
+     &["zsh", "-c"],
+     &["zsh", "-lc"],
++    &["niu"],
++    &["niu", "-C"],
++    &["niu", "-c"],
++    &["niu", "-lc"],
++    &["niu", "--repl-command"],
++    &["niu.exe"],
++    &["niu.exe", "-C"],
++    &["niu.exe", "-c"],
++    &["niu.exe", "-lc"],
++    &["niu.exe", "--repl-command"],
+ ];
+ 
+ /// Describes which unmatched-command heuristics should classify the command
+diff --git a/codex-rs/core/src/exec_policy_tests.rs b/codex-rs/core/src/exec_policy_tests.rs
+index c2dfb19ee1f..784e8f05410 100644
+--- a/codex-rs/core/src/exec_policy_tests.rs
++++ b/codex-rs/core/src/exec_policy_tests.rs
+@@ -2079,6 +2079,13 @@ fn derive_requested_execpolicy_amendment_returns_none_for_shell_and_powershell_v
+         vec!["sh".to_string(), "-c".to_string()],
+         vec!["sh".to_string(), "-lc".to_string()],
+         vec!["zsh".to_string(), "-lc".to_string()],
++        vec!["niu".to_string()],
++        vec!["niu".to_string(), "-C".to_string()],
++        vec!["niu".to_string(), "-c".to_string()],
++        vec!["niu".to_string(), "--repl-command".to_string()],
++        vec!["niu.exe".to_string(), "-C".to_string()],
++        vec!["niu.exe".to_string(), "-c".to_string()],
++        vec!["niu.exe".to_string(), "--repl-command".to_string()],
+         vec!["/bin/bash".to_string(), "-lc".to_string()],
+         vec!["/bin/zsh".to_string(), "-lc".to_string()],
+         vec!["pwsh".to_string()],
+diff --git a/codex-rs/core/src/hook_environment_executor.rs b/codex-rs/core/src/hook_environment_executor.rs
+index a875c7f8149..4dadea0f67b 100644
+--- a/codex-rs/core/src/hook_environment_executor.rs
++++ b/codex-rs/core/src/hook_environment_executor.rs
+@@ -198,7 +198,7 @@ impl HookEnvironmentExecutor for EnvironmentCommandExecutor {
+             let input_json = format!("{input_json}\n").into_bytes();
+             let script = match shell.shell_type {
+                 // Start the hook on a new line so a leading `(` doesn't become Bash's arithmetic `((`.
+-                ShellType::Sh | ShellType::Bash | ShellType::Zsh => format!(
++                ShellType::Sh | ShellType::Bash | ShellType::Zsh | ShellType::Niu => format!(
+                     "IFS= read -r codex_hook_input; printf '%s' \"$codex_hook_input\" | (\n{command}\n)"
+                 ),
+                 // A script block can reset `$?`. Run the hook at the top level and preserve its
+diff --git a/codex-rs/core/src/session/tests.rs b/codex-rs/core/src/session/tests.rs
+index 97cea507b1c..dbf619c7086 100644
+--- a/codex-rs/core/src/session/tests.rs
++++ b/codex-rs/core/src/session/tests.rs
+@@ -1703,7 +1703,17 @@ async fn user_shell_commands_do_not_inherit_managed_network_proxy() -> anyhow::R
+     assert!(turn_context.network.is_some());
+ 
+     #[cfg(windows)]
+-    let command = r#"$val = $env:HTTP_PROXY; if ([string]::IsNullOrEmpty($val)) { $val = 'not-set' } ; [System.Console]::Write($val)"#.to_string();
++    // The Windows default shell depends on what is installed (PowerShell or a
++    // bash-like shell such as NiuBash), so match the command to its family.
++    let command = {
++        use codex_shell_command::shell_detect::ShellType;
++        match codex_shell_command::shell_detect::default_user_shell().shell_type {
++            ShellType::PowerShell | ShellType::Cmd => {
++                r#"$val = $env:HTTP_PROXY; if ([string]::IsNullOrEmpty($val)) { $val = 'not-set' } ; [System.Console]::Write($val)"#.to_string()
++            }
++            _ => r#"printf '%s' "${HTTP_PROXY:-not-set}""#.to_string(),
++        }
++    };
+     #[cfg(not(windows))]
+     let command = r#"sh -c "printf '%s' \"${HTTP_PROXY:-not-set}\"""#.to_string();
+ 
+diff --git a/codex-rs/core/src/shell.rs b/codex-rs/core/src/shell.rs
+index da0fbbea1f7..2ad48f6a92b 100644
+--- a/codex-rs/core/src/shell.rs
++++ b/codex-rs/core/src/shell.rs
+@@ -31,6 +31,14 @@ impl Shell {
+                     command.to_string(),
+                 ]
+             }
++            ShellType::Niu => {
++                let arg = if use_login_shell { "-C" } else { "-c" };
++                vec![
++                    self.shell_path.to_string_lossy().to_string(),
++                    arg.to_string(),
++                    command.to_string(),
++                ]
++            }
+             ShellType::PowerShell => {
+                 let mut args = vec![self.shell_path.to_string_lossy().to_string()];
+                 if !use_login_shell {
+@@ -68,6 +76,7 @@ impl Shell {
+             "powershell" => ShellType::PowerShell,
+             "sh" => ShellType::Sh,
+             "cmd" => ShellType::Cmd,
++            "niu" => ShellType::Niu,
+             name => anyhow::bail!("unknown environment shell `{name}`"),
+         };
+ 
+@@ -167,6 +176,28 @@ pub fn default_user_shell() -> Shell {
+     codex_shell_command::shell_detect::default_user_shell().into()
+ }
+ 
++#[cfg(test)]
++mod platform_independent_tests {
++    use super::*;
++
++    #[test]
++    fn niu_uses_profile_and_no_profile_exec_args() {
++        let shell = Shell {
++            shell_type: ShellType::Niu,
++            shell_path: PathBuf::from("niu.exe"),
++        };
++
++        assert_eq!(
++            shell.derive_exec_args("echo hello", /*use_login_shell*/ false),
++            vec!["niu.exe", "-c", "echo hello"]
++        );
++        assert_eq!(
++            shell.derive_exec_args("echo hello", /*use_login_shell*/ true),
++            vec!["niu.exe", "-C", "echo hello"]
++        );
++    }
++}
++
+ #[cfg(all(test, target_os = "macos"))]
+ fn default_user_shell_from_path(user_shell_path: Option<PathBuf>) -> Shell {
+     codex_shell_command::shell_detect::default_user_shell_from_path(user_shell_path).into()
+diff --git a/codex-rs/core/src/shell_snapshot.rs b/codex-rs/core/src/shell_snapshot.rs
+index 286727c8838..c6c1196cbd0 100644
+--- a/codex-rs/core/src/shell_snapshot.rs
++++ b/codex-rs/core/src/shell_snapshot.rs
+@@ -109,6 +109,13 @@ const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(10);
+ const SNAPSHOT_RETENTION: Duration = Duration::from_secs(60 * 60 * 24 * 3); // 3 days retention.
+ const SNAPSHOT_DIR: &str = "shell_snapshots";
+ 
++fn shell_snapshot_supported(shell_type: ShellType) -> bool {
++    !matches!(
++        shell_type,
++        ShellType::PowerShell | ShellType::Cmd | ShellType::Niu
++    )
++}
++
+ impl ShellSnapshot {
+     pub(crate) fn new(
+         codex_home: AbsolutePathBuf,
+@@ -166,6 +173,10 @@ impl ShellSnapshot {
+         }
+ 
+         let shell = shell?;
++        if !shell_snapshot_supported(shell.shell_type) {
++            return None;
++        }
++
+         // TODO(anp): Migrate shell snapshot creation to accept PathUri and defer native
+         // conversion to the spawned shell process.
+         let cwd = cwd.to_abs_path().ok()?;
+@@ -548,7 +559,7 @@ async fn write_shell_snapshot(
+     sandbox: Option<&ShellSnapshotSandbox>,
+ ) -> Result<Option<SnapshotCredentials>> {
+     let shell_type = shell.shell_type;
+-    if shell_type == ShellType::PowerShell || shell_type == ShellType::Cmd {
++    if !shell_snapshot_supported(shell_type) {
+         bail!("Shell snapshot not supported yet for {shell_type:?}");
+     }
+     let (snapshot, credentials) = capture_snapshot(
+diff --git a/codex-rs/core/src/shell_snapshot_tests.rs b/codex-rs/core/src/shell_snapshot_tests.rs
+index 88dc10d07a7..ee4eee16319 100644
+--- a/codex-rs/core/src/shell_snapshot_tests.rs
++++ b/codex-rs/core/src/shell_snapshot_tests.rs
+@@ -239,6 +239,16 @@ async fn snapshot_helper_exec_metadata_child() -> Result<()> {
+     Ok(())
+ }
+ 
++#[test]
++fn shell_snapshot_support_excludes_non_replayable_shells() {
++    assert!(shell_snapshot_supported(ShellType::Bash));
++    assert!(shell_snapshot_supported(ShellType::Zsh));
++    assert!(shell_snapshot_supported(ShellType::Sh));
++    assert!(!shell_snapshot_supported(ShellType::PowerShell));
++    assert!(!shell_snapshot_supported(ShellType::Cmd));
++    assert!(!shell_snapshot_supported(ShellType::Niu));
++}
++
+ #[test]
+ fn snapshot_file_name_parser_supports_legacy_and_suffixed_names() {
+     let session_id = "019cf82b-6a62-7700-bbbd-46909794ef89";
+diff --git a/codex-rs/core/src/shell_tests.rs b/codex-rs/core/src/shell_tests.rs
+index 1077aba2b65..001023e9d95 100644
+--- a/codex-rs/core/src/shell_tests.rs
++++ b/codex-rs/core/src/shell_tests.rs
+@@ -142,6 +142,19 @@ fn derive_exec_args() {
+         test_powershell_shell.derive_exec_args("echo hello", /*use_login_shell*/ true),
+         vec!["pwsh.exe", "-Command", "echo hello"]
+     );
++
++    let test_niu_shell = Shell {
++        shell_type: ShellType::Niu,
++        shell_path: PathBuf::from("niu.exe"),
++    };
++    assert_eq!(
++        test_niu_shell.derive_exec_args("echo hello", /*use_login_shell*/ false),
++        vec!["niu.exe", "-c", "echo hello"]
++    );
++    assert_eq!(
++        test_niu_shell.derive_exec_args("echo hello", /*use_login_shell*/ true),
++        vec!["niu.exe", "-C", "echo hello"]
++    );
+ }
+ 
+ /// Diagnostics and `$LINENO` must refer to the original script, even with newlines in the package path.
+diff --git a/codex-rs/core/src/tools/handlers/shell_spec.rs b/codex-rs/core/src/tools/handlers/shell_spec.rs
+index afcb12d27ca..3e2840bc551 100644
+--- a/codex-rs/core/src/tools/handlers/shell_spec.rs
++++ b/codex-rs/core/src/tools/handlers/shell_spec.rs
+@@ -322,6 +322,7 @@ fn file_system_permissions_schema() -> JsonSchema {
+ 
+ fn windows_shell_guidance() -> &'static str {
+     r#"Windows safety rules:
++- If `<shell>niu</shell>` appears in the environment context, commands run in Niu by default. For PowerShell-specific syntax, invoke PowerShell explicitly with `pwsh -Command ...` or `powershell.exe -Command ...`.
+ - Do not compose destructive filesystem commands across shells. Do not enumerate paths in PowerShell and then pass them to `cmd /c`, batch builtins, or another shell for deletion or moving. Use one shell end-to-end, prefer native PowerShell cmdlets such as `Remove-Item` / `Move-Item` with `-LiteralPath`, and avoid string-built shell commands for file operations.
+ - Before any recursive delete or move on Windows, verify the resolved absolute target paths stay within the intended workspace or explicitly named target directory. Never issue a recursive delete or move against a computed path if the final target has not been checked.
+ - When using `Start-Process` to launch a background helper or service, pass `-WindowStyle Hidden` unless the user explicitly asked for a visible interactive window. Use visible windows only for interactive tools the user needs to see or control."#
+diff --git a/codex-rs/core/src/tools/runtimes/unified_exec.rs b/codex-rs/core/src/tools/runtimes/unified_exec.rs
+index 9ffd19ac476..757c046b8ba 100644
+--- a/codex-rs/core/src/tools/runtimes/unified_exec.rs
++++ b/codex-rs/core/src/tools/runtimes/unified_exec.rs
+@@ -712,7 +712,7 @@ async fn warn_if_remote_credential_masking_unavailable(
+     } else if match prepared.resolved.shell.shell.shell_type {
+         ShellType::Bash => prepared.resolved.shell.use_login_shell || req.shell_snapshot.is_some(),
+         ShellType::Zsh => !prepared.resolved.shell.use_login_shell || req.shell_snapshot.is_none(),
+-        ShellType::Sh | ShellType::PowerShell | ShellType::Cmd => true,
++        ShellType::Sh | ShellType::PowerShell | ShellType::Cmd | ShellType::Niu => true,
+     } {
+         format!(
+             "Credential masking is unavailable for this shell startup on environment `{environment_id}`. This command will run with unmasked credentials."
+diff --git a/codex-rs/docs/niu-first-class-shell-plan.md b/codex-rs/docs/niu-first-class-shell-plan.md
+new file mode 100644
+index 00000000000..b8bc3853c6a
+--- /dev/null
++++ b/codex-rs/docs/niu-first-class-shell-plan.md
+@@ -0,0 +1,46 @@
++# NiuBash First-Class Shell Plan
++
++## Goal
++
++Make NiuBash a first-class Codex shell on Windows instead of relying only on a configurable shell path workaround.
++
++## Current Upstream Shape
++
++- Shell identity is centralized in `codex-shell-command::shell_detect::ShellType`.
++- Command argv generation happens in `codex-core::shell::Shell::derive_exec_args`.
++- Approval, safety, dangerous-command detection, and apply_patch interception reuse bash-like shell parsing for `bash`, `zsh`, and `sh`.
++- Windows currently defaults to PowerShell when no explicit shell path is provided.
++
++## Implementation Phases
++
++1. Add `ShellType::Niu`
++   - Recognize `niu` and `niu.exe`.
++   - Report the stable shell name as `niu`.
++   - Resolve via PATH first, then common Windows install locations.
++
++2. Make NiuBash the preferred Windows default
++   - On Windows, choose NiuBash when it is installed.
++   - Fall back to PowerShell and then the ultimate `cmd.exe` fallback.
++
++3. Generate native NiuBash exec argv
++   - Use `niu -C <script>` for login/profile calls so user configuration is loaded.
++   - Use `niu -c <script>` when login/profile loading is disabled.
++   - Do not emit `-lc`; current NiuBash exposes `-C` instead of bash/zsh-style login-shell flags.
++
++4. Integrate Codex safety behavior
++   - Treat NiuBash as bash-like for command parsing, safe-command checks, dangerous-command checks, approval canonicalization, and apply_patch heredoc interception.
++   - Ban broad persisted approval prefixes such as `niu`, `niu -C`, `niu --repl-command`, and `niu -c`.
++
++5. Preserve environment/snapshot behavior
++   - Use the portable sh snapshot script for NiuBash when snapshotting is available.
++   - Keep PowerShell-only UTF-8 and profile handling scoped to PowerShell.
++
++6. Update protocol comments and tests
++   - Document `niu` as a stable shell name.
++   - Add targeted tests for detection, argv generation, safety parsing, dangerous parsing, canonicalization, and apply_patch interception.
++
++## Follow-Up Work
++
++- Add a formal user-facing config knob only if upstream wants shell selection to be configurable independently from auto-detection.
++- Add NiuBash CI coverage once a stable installer or test binary is available on Windows runners.
++- Consider adding `-lc` compatibility in NiuBash itself later; Codex should not depend on it for first-class support.
+diff --git a/codex-rs/exec-server-protocol/src/protocol.rs b/codex-rs/exec-server-protocol/src/protocol.rs
+index 539f94f689a..76a9dcff068 100644
+--- a/codex-rs/exec-server-protocol/src/protocol.rs
++++ b/codex-rs/exec-server-protocol/src/protocol.rs
+@@ -354,7 +354,7 @@ impl EnvironmentInfo {
+ #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+ #[serde(rename_all = "camelCase")]
+ pub struct ShellInfo {
+-    /// Stable shell name, for example `zsh`, `bash`, `powershell`, `sh`, or `cmd`.
++    /// Stable shell name, for example `zsh`, `bash`, `powershell`, `sh`, `cmd`, or `niu`.
+     pub name: String,
+     /// Target-native shell executable path or command name. Fallbacks such as `cmd.exe` need not
+     /// be absolute, so this is not a [`PathUri`].
+diff --git a/codex-rs/exec-server/src/shell_snapshot.rs b/codex-rs/exec-server/src/shell_snapshot.rs
+index 5c5397e48f8..3a8e24299fa 100644
+--- a/codex-rs/exec-server/src/shell_snapshot.rs
++++ b/codex-rs/exec-server/src/shell_snapshot.rs
+@@ -381,7 +381,7 @@ impl ShellSnapshotCache {
+             ShellType::Bash => ("-pc", "set +o privileged\n"),
+             ShellType::Zsh => ("-fc", "setopt RCS\n"),
+             ShellType::Sh => ("-c", ""),
+-            ShellType::PowerShell | ShellType::Cmd => unreachable!(),
++            ShellType::PowerShell | ShellType::Cmd | ShellType::Niu => unreachable!(),
+         };
+         *flag = shell_flag.to_string();
+         *script = if protected {
+diff --git a/codex-rs/exec-server/src/shell_snapshot_file.rs b/codex-rs/exec-server/src/shell_snapshot_file.rs
+index 08ff6df9714..7f42a8b4345 100644
+--- a/codex-rs/exec-server/src/shell_snapshot_file.rs
++++ b/codex-rs/exec-server/src/shell_snapshot_file.rs
+@@ -34,7 +34,7 @@ pub(super) fn materialize(shell: ShellType, state: &str) -> io::Result<File> {
+         ShellType::Zsh => format!(
+             "__codex_snapshot_fd={fd}\nexec {{__codex_snapshot_fd}}<&-\nunset __codex_snapshot_fd\n"
+         ),
+-        ShellType::Sh | ShellType::PowerShell | ShellType::Cmd => {
++        ShellType::Sh | ShellType::PowerShell | ShellType::Cmd | ShellType::Niu => {
+             return Err(io::Error::other("unsupported snapshot shell"));
+         }
+     };
+diff --git a/codex-rs/sandboxing/src/manager.rs b/codex-rs/sandboxing/src/manager.rs
+index ec2dd71148a..57b9f7a43f6 100644
+--- a/codex-rs/sandboxing/src/manager.rs
++++ b/codex-rs/sandboxing/src/manager.rs
+@@ -725,11 +725,31 @@ pub(super) fn wrap_windows_file_system_helper(
+     };
+     // transform() may have made the inner command a Codex helper. Only that
+     // helper needs materializing; an arbitrary workload such as cmd.exe does not.
+-    if Path::new(program.as_str()) == sandbox_exe {
+-        let helper = codex_windows_sandbox::resolve_exe_for_launch(sandbox_exe, codex_home);
++    let source = std::path::PathBuf::from(&program);
++    let materialized_helper = (Path::new(program.as_str()) == sandbox_exe)
++        .then(|| codex_windows_sandbox::resolve_exe_for_launch(sandbox_exe, codex_home));
++    if let Some(helper) = &materialized_helper {
+         *program = helper.to_string_lossy().into_owned();
+     }
+ 
++    // The sandboxed child must be able to reach the workload it is asked to
++    // launch. An external shell such as niu.exe can live outside the configured
++    // read roots, and a materialized helper lands in the codex helper bin dir.
++    let mut additional_read_roots = Vec::new();
++    for path in [Some(source.as_path()), materialized_helper.as_deref()] {
++        let Some(path) = path else {
++            continue;
++        };
++        if path.is_absolute()
++            && let Some(parent) = path.parent()
++        {
++            let parent = parent.to_path_buf();
++            if !additional_read_roots.iter().any(|root| root == &parent) {
++                additional_read_roots.push(parent);
++            }
++        }
++    }
++
+     let inner_command = std::mem::take(&mut request.command);
+     let proxy_enforced = request.network.is_some();
+     let network_proxy_restricting_sid = windows_proxy_restricting_sid(
+@@ -773,6 +793,7 @@ pub(super) fn wrap_windows_file_system_helper(
+             WindowsSandboxProxySettingsMode::Preserve,
+             read_roots_override,
+             read_roots_include_platform_defaults,
++            additional_read_roots.as_slice(),
+             write_roots_override,
+             deny_read_paths_override,
+             deny_write_paths_override,
+diff --git a/codex-rs/sandboxing/src/manager_tests.rs b/codex-rs/sandboxing/src/manager_tests.rs
+index deb4c5ea98c..d920403ab66 100644
+--- a/codex-rs/sandboxing/src/manager_tests.rs
++++ b/codex-rs/sandboxing/src/manager_tests.rs
+@@ -1205,6 +1205,19 @@ fn windows_file_system_wrapper_materializes_inner_helper() {
+             .iter()
+             .any(|arg| arg == "--deny-write-paths-json")
+     );
++    let additional_read_roots_json = exec_request
++        .command
++        .windows(2)
++        .find_map(|args| (args[0] == "--additional-read-roots-json").then_some(&args[1]))
++        .expect("additional read roots");
++    let additional_read_roots =
++        serde_json::from_str::<Vec<std::path::PathBuf>>(additional_read_roots_json)
++            .expect("parse additional read roots");
++    assert!(
++        additional_read_roots
++            .iter()
++            .any(|root| root == helper_dir.path())
++    );
+     assert_eq!(
+         exec_request.command[separator_index + 2],
+         "--codex-run-as-fs-helper"
+diff --git a/codex-rs/sandboxing/src/spawn.rs b/codex-rs/sandboxing/src/spawn.rs
+index afdb1429202..5be173addb2 100644
+--- a/codex-rs/sandboxing/src/spawn.rs
++++ b/codex-rs/sandboxing/src/spawn.rs
+@@ -100,6 +100,7 @@ pub async fn spawn_process(request: SpawnRequest<'_>) -> Result<SpawnedProcess>
+                         .and_then(|value| value.read_roots_override.as_deref()),
+                     read_roots_include_platform_defaults: overrides
+                         .is_some_and(|value| value.read_roots_include_platform_defaults),
++                    additional_read_roots: &[],
+                     write_roots_override: overrides
+                         .and_then(|value| value.write_roots_override.as_deref()),
+                     deny_read_paths_override: overrides.map_or(empty_paths, |value| {
+diff --git a/codex-rs/shell-command/src/bash.rs b/codex-rs/shell-command/src/bash.rs
+index d092127c556..81335c8bc8b 100644
+--- a/codex-rs/shell-command/src/bash.rs
++++ b/codex-rs/shell-command/src/bash.rs
+@@ -104,12 +104,20 @@ pub fn extract_bash_command(command: &[String]) -> Option<(&str, &str)> {
+     let [shell, flag, script] = command else {
+         return None;
+     };
+-    if !matches!(flag.as_str(), "-lc" | "-c")
+-        || !matches!(
+-            detect_shell_type(PathBuf::from(shell)),
+-            Some(ShellType::Zsh) | Some(ShellType::Bash) | Some(ShellType::Sh)
+-        )
+-    {
++    let shell_type = detect_shell_type(PathBuf::from(shell));
++    let valid_shell_flag = match shell_type {
++        Some(ShellType::Zsh | ShellType::Bash | ShellType::Sh) => {
++            matches!(flag.as_str(), "-lc" | "-c")
++        }
++        // NiuBash exposes -C for profile-aware runs and -c for plain runs, not
++        // bash/zsh-style -lc. Accepting a flag NiuBash rejects would let that
++        // script pass through unextracted and therefore uninspected, so keep
++        // this set in step with the shell: add "-lc" only once NiuBash supports
++        // it (codex-rs/docs/niu-first-class-shell-plan.md).
++        Some(ShellType::Niu) => matches!(flag.as_str(), "-C" | "--repl-command" | "-c"),
++        _ => false,
++    };
++    if !valid_shell_flag {
+         return None;
+     }
+     Some((shell, script))
+@@ -517,6 +525,47 @@ mod tests {
+         assert_eq!(parsed, vec![vec!["ls".to_string()]]);
+     }
+ 
++    #[test]
++    fn parse_niu_repl_command_plain_commands() {
++        for flag in ["-C", "--repl-command"] {
++            let command = vec![
++                "niu".to_string(),
++                flag.to_string(),
++                "git status".to_string(),
++            ];
++            let parsed = parse_shell_lc_plain_commands(&command).unwrap();
++            assert_eq!(
++                parsed,
++                vec![vec!["git".to_string(), "status".to_string()]],
++                "{flag}"
++            );
++        }
++    }
++
++    #[test]
++    fn niu_wrapper_flags_match_the_shell_it_wraps() {
++        // Security boundary: a wrapper flag NiuBash does not support must not be
++        // treated as a shell wrapper, because the inner script would then skip
++        // command parsing and inspection entirely. NiuBash exposes -C and -c
++        // (plus --repl-command for REPL calls) and deliberately has no -lc.
++        for flag in ["-C", "-c", "--repl-command"] {
++            let command = vec!["niu".to_string(), flag.to_string(), "ls".to_string()];
++            assert_eq!(
++                extract_bash_command(&command),
++                Some(("niu", "ls")),
++                "{flag} must extract the wrapped script"
++            );
++        }
++        for flag in ["-lc", "-l", "-i", "--login"] {
++            let command = vec!["niu".to_string(), flag.to_string(), "ls".to_string()];
++            assert_eq!(
++                extract_bash_command(&command),
++                None,
++                "{flag} is not a NiuBash wrapper flag and must not be treated as one"
++            );
++        }
++    }
++
+     #[test]
+     fn accepts_concatenated_flag_and_value() {
+         // Test case: -g"*.py" (flag directly concatenated with quoted value)
+diff --git a/codex-rs/shell-command/src/command_safety/is_dangerous_command.rs b/codex-rs/shell-command/src/command_safety/is_dangerous_command.rs
+index 2440f17001d..6854bd2075e 100644
+--- a/codex-rs/shell-command/src/command_safety/is_dangerous_command.rs
++++ b/codex-rs/shell-command/src/command_safety/is_dangerous_command.rs
+@@ -298,6 +298,15 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn forced_rm_in_niu_script_is_dangerous() {
++        let command = vec_str(&["niu", "-C", "echo ok && rm -rf /tmp/example"]);
++        assert_eq!(
++            dangerous_command_match(&command),
++            Some(DangerousCommandMatch::ForcedRm)
++        );
++    }
++
+     #[test]
+     fn non_forced_or_non_literal_rm_is_not_dangerous() {
+         for command in [
+diff --git a/codex-rs/shell-command/src/parse_command.rs b/codex-rs/shell-command/src/parse_command.rs
+index aeb5a1dcea4..55e105bd3b8 100644
+--- a/codex-rs/shell-command/src/parse_command.rs
++++ b/codex-rs/shell-command/src/parse_command.rs
+@@ -346,6 +346,21 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn niu_repl_command_supports_cat() {
++        let inner = "cat README.md";
++        for flag in ["-C", "--repl-command"] {
++            assert_parsed(
++                &vec_str(&["niu", flag, inner]),
++                vec![ParsedCommand::Read {
++                    cmd: inner.to_string(),
++                    name: "README.md".to_string(),
++                    path: PathBuf::from("README.md"),
++                }],
++            );
++        }
++    }
++
+     #[test]
+     fn supports_bat() {
+         let inner = "bat --theme TwoDark README.md";
+diff --git a/codex-rs/shell-command/src/shell_detect.rs b/codex-rs/shell-command/src/shell_detect.rs
+index 3aecd03d934..44e6b1ecaa3 100644
+--- a/codex-rs/shell-command/src/shell_detect.rs
++++ b/codex-rs/shell-command/src/shell_detect.rs
+@@ -10,6 +10,7 @@ pub enum ShellType {
+     PowerShell,
+     Sh,
+     Cmd,
++    Niu,
+ }
+ 
+ impl ShellType {
+@@ -20,6 +21,7 @@ impl ShellType {
+             Self::PowerShell => "powershell",
+             Self::Sh => "sh",
+             Self::Cmd => "cmd",
++            Self::Niu => "niu",
+         }
+     }
+ }
+@@ -45,6 +47,7 @@ pub fn detect_shell_type(shell_path: impl AsRef<std::path::Path>) -> Option<Shel
+         Some("bash") => Some(ShellType::Bash),
+         Some("pwsh") => Some(ShellType::PowerShell),
+         Some("powershell") => Some(ShellType::PowerShell),
++        Some("niu") => Some(ShellType::Niu),
+         _ => {
+             let shell_name = shell_path.file_stem();
+             if let Some(shell_name) = shell_name {
+@@ -325,6 +328,40 @@ fn get_cmd_shell() -> Option<DetectedShell> {
+     })
+ }
+ 
++#[cfg(windows)]
++const NIU_FALLBACK_PATHS: &[&str] = &[
++    r#"C:\Program Files\Niubash\niu.exe"#,
++    r#"C:\Program Files (x86)\Niubash\niu.exe"#,
++];
++
++#[cfg(windows)]
++fn get_local_app_data_niu_shell_path() -> Option<PathBuf> {
++    let local_app_data = std::env::var_os("LOCALAPPDATA")?;
++    file_exists(
++        std::path::Path::new(&local_app_data)
++            .join("Programs")
++            .join("Niubash")
++            .join("niu.exe")
++            .as_path(),
++    )
++}
++
++#[cfg(windows)]
++fn get_niu_shell() -> Option<DetectedShell> {
++    let shell_path = get_shell_path(ShellType::Niu, "niu", NIU_FALLBACK_PATHS)
++        .or_else(get_local_app_data_niu_shell_path);
++
++    shell_path.map(|shell_path| DetectedShell {
++        shell_type: ShellType::Niu,
++        shell_path,
++    })
++}
++
++#[cfg(not(windows))]
++fn get_niu_shell() -> Option<DetectedShell> {
++    None
++}
++
+ pub fn ultimate_fallback_shell() -> DetectedShell {
+     if cfg!(windows) {
+         DetectedShell {
+@@ -353,6 +390,7 @@ pub fn get_shell(shell_type: ShellType) -> Option<DetectedShell> {
+         ShellType::PowerShell => get_powershell_shell(),
+         ShellType::Sh => get_sh_shell(),
+         ShellType::Cmd => get_cmd_shell(),
++        ShellType::Niu => get_niu_shell(),
+     }
+ }
+ 
+@@ -362,7 +400,14 @@ pub fn default_user_shell() -> DetectedShell {
+ 
+ pub fn default_user_shell_from_path(user_shell_path: Option<PathBuf>) -> DetectedShell {
+     if cfg!(windows) {
+-        get_shell(ShellType::PowerShell).unwrap_or_else(ultimate_fallback_shell)
++        let user_default_shell = user_shell_path
++            .and_then(|shell| detect_shell_type(&shell))
++            .and_then(get_shell);
++
++        user_default_shell
++            .or_else(|| get_shell(ShellType::Niu))
++            .or_else(|| get_shell(ShellType::PowerShell))
++            .unwrap_or_else(ultimate_fallback_shell)
+     } else {
+         let user_default_shell = user_shell_path
+             .and_then(|shell| detect_shell_type(&shell))
+@@ -457,6 +502,14 @@ mod tests {
+             detect_shell_type(PathBuf::from("powershell")),
+             Some(ShellType::PowerShell)
+         );
++        assert_eq!(
++            detect_shell_type(PathBuf::from("niu")),
++            Some(ShellType::Niu)
++        );
++        assert_eq!(
++            detect_shell_type(PathBuf::from("niu.exe")),
++            Some(ShellType::Niu)
++        );
+         assert_eq!(detect_shell_type(PathBuf::from("fish")), None);
+         assert_eq!(detect_shell_type(PathBuf::from("other")), None);
+         assert_eq!(
+@@ -504,5 +557,22 @@ mod tests {
+             detect_shell_type(PathBuf::from("cmd.exe")),
+             Some(ShellType::Cmd)
+         );
++        assert_eq!(
++            detect_shell_type(PathBuf::from(if cfg!(windows) {
++                r"C:\Users\example\AppData\Local\Programs\Niu\niu.exe"
++            } else {
++                "/usr/local/bin/niu"
++            })),
++            Some(ShellType::Niu)
++        );
++    }
++
++    #[test]
++    fn windows_default_user_shell_prefers_niu_when_available() {
++        if !cfg!(windows) || get_shell(ShellType::Niu).is_none() {
++            return;
++        }
++
++        assert_eq!(default_user_shell().shell_type, ShellType::Niu);
+     }
+ }
+diff --git a/codex-rs/shell-command/src/shell_snapshot_capture.rs b/codex-rs/shell-command/src/shell_snapshot_capture.rs
+index 9ffadc6074c..7207a27ba87 100644
+--- a/codex-rs/shell-command/src/shell_snapshot_capture.rs
++++ b/codex-rs/shell-command/src/shell_snapshot_capture.rs
+@@ -79,7 +79,7 @@ fn capture_script(
+         ShellType::Zsh => zsh_snapshot_script(options.startup),
+         ShellType::Bash => bash_snapshot_script(options.startup),
+         ShellType::Sh => sh_snapshot_script(options.startup),
+-        ShellType::PowerShell | ShellType::Cmd => return None,
++        ShellType::PowerShell | ShellType::Cmd | ShellType::Niu => return None,
+     };
+     let declarations = if options.declarations {
+         exports::script(shell_type)
+diff --git a/codex-rs/shell-command/src/shell_snapshot_exports.rs b/codex-rs/shell-command/src/shell_snapshot_exports.rs
+index 96ac267eb2d..93bf09a18ae 100644
+--- a/codex-rs/shell-command/src/shell_snapshot_exports.rs
++++ b/codex-rs/shell-command/src/shell_snapshot_exports.rs
+@@ -70,7 +70,7 @@ done
+ fi
+ "#
+         }
+-        ShellType::PowerShell | ShellType::Cmd => return String::new(),
++        ShellType::PowerShell | ShellType::Cmd | ShellType::Niu => return String::new(),
+     };
+     script
+         .replace(
+diff --git a/codex-rs/shell-command/src/startup.rs b/codex-rs/shell-command/src/startup.rs
+index ede02e05122..c393ea24ed3 100644
+--- a/codex-rs/shell-command/src/startup.rs
++++ b/codex-rs/shell-command/src/startup.rs
+@@ -25,6 +25,6 @@ fi
+ fi
+ "#
+         }
+-        ShellType::Sh | ShellType::PowerShell | ShellType::Cmd => "",
++        ShellType::Sh | ShellType::PowerShell | ShellType::Cmd | ShellType::Niu => "",
+     }
+ }
+diff --git a/codex-rs/windows-sandbox-rs/src/elevated_impl.rs b/codex-rs/windows-sandbox-rs/src/elevated_impl.rs
+index 69cdb39ea67..2b45937f6a9 100644
+--- a/codex-rs/windows-sandbox-rs/src/elevated_impl.rs
++++ b/codex-rs/windows-sandbox-rs/src/elevated_impl.rs
+@@ -17,6 +17,7 @@ pub struct ElevatedSandboxProfileCaptureRequest<'a> {
+     pub network_proxy_restricting_sid: Option<String>,
+     pub read_roots_override: Option<&'a [PathBuf]>,
+     pub read_roots_include_platform_defaults: bool,
++    pub additional_read_roots: &'a [PathBuf],
+     pub write_roots_override: Option<&'a [PathBuf]>,
+     pub deny_read_paths_override: &'a [AbsolutePathBuf],
+     pub deny_write_paths_override: &'a [AbsolutePathBuf],
+@@ -113,6 +114,7 @@ mod windows_impl {
+             network_proxy_restricting_sid,
+             read_roots_override,
+             read_roots_include_platform_defaults,
++            additional_read_roots,
+             write_roots_override,
+             deny_read_paths_override,
+             deny_write_paths_override,
+@@ -147,6 +149,7 @@ mod windows_impl {
+             codex_home,
+             read_roots_override,
+             read_roots_include_platform_defaults,
++            additional_read_roots,
+             write_roots_override,
+             &deny_read_paths_override,
+             &deny_write_paths_override,
+@@ -236,6 +239,7 @@ mod windows_impl {
+                         codex_home,
+                         read_roots_override,
+                         read_roots_include_platform_defaults,
++                        additional_read_roots,
+                         write_roots_override,
+                         &deny_read_paths_override,
+                         &deny_write_paths_override,
+diff --git a/codex-rs/windows-sandbox-rs/src/identity.rs b/codex-rs/windows-sandbox-rs/src/identity.rs
+index e730e34c05f..a17eb2018d7 100644
+--- a/codex-rs/windows-sandbox-rs/src/identity.rs
++++ b/codex-rs/windows-sandbox-rs/src/identity.rs
+@@ -271,6 +271,7 @@ pub fn require_logon_sandbox_creds(
+     codex_home: &Path,
+     read_roots_override: Option<&[PathBuf]>,
+     read_roots_include_platform_defaults: bool,
++    additional_read_roots: &[PathBuf],
+     write_roots_override: Option<&[PathBuf]>,
+     deny_read_paths_override: &[PathBuf],
+     deny_write_paths_override: &[PathBuf],
+@@ -278,11 +279,12 @@ pub fn require_logon_sandbox_creds(
+     proxy_settings_mode: crate::WindowsSandboxProxySettingsMode,
+ ) -> Result<SandboxCreds> {
+     let runtime = crate::setup::current_setup_runtime();
+-    let needed_read = read_roots_override
++    let mut needed_read = read_roots_override
+         .map(<[PathBuf]>::to_vec)
+         .unwrap_or_else(|| {
+             gather_read_roots(command_cwd, permissions, env_map, codex_home, runtime)
+         });
++    needed_read.extend(additional_read_roots.iter().cloned());
+     let needed_write = write_roots_override
+         .map(<[PathBuf]>::to_vec)
+         .unwrap_or_else(|| gather_write_roots_for_permissions(permissions, command_cwd, env_map));
+@@ -501,6 +503,7 @@ pub(crate) fn refresh_logon_sandbox_creds(
+     codex_home: &Path,
+     read_roots_override: Option<&[PathBuf]>,
+     read_roots_include_platform_defaults: bool,
++    additional_read_roots: &[PathBuf],
+     write_roots_override: Option<&[PathBuf]>,
+     deny_read_paths_override: &[PathBuf],
+     deny_write_paths_override: &[PathBuf],
+@@ -515,6 +518,7 @@ pub(crate) fn refresh_logon_sandbox_creds(
+         codex_home,
+         read_roots_override,
+         read_roots_include_platform_defaults,
++        additional_read_roots,
+         write_roots_override,
+         deny_read_paths_override,
+         deny_write_paths_override,
+diff --git a/codex-rs/windows-sandbox-rs/src/spawn_prep.rs b/codex-rs/windows-sandbox-rs/src/spawn_prep.rs
+index a19f0eeaac0..56358d6f911 100644
+--- a/codex-rs/windows-sandbox-rs/src/spawn_prep.rs
++++ b/codex-rs/windows-sandbox-rs/src/spawn_prep.rs
+@@ -354,6 +354,7 @@ pub(crate) fn prepare_elevated_spawn_context_for_permissions(
+     command: &[String],
+     read_roots_override: Option<&[PathBuf]>,
+     read_roots_include_platform_defaults: bool,
++    additional_read_roots: &[PathBuf],
+     write_roots_override: Option<&[PathBuf]>,
+     deny_read_paths_override: &[PathBuf],
+     deny_write_paths_override: &[PathBuf],
+@@ -406,6 +407,7 @@ pub(crate) fn prepare_elevated_spawn_context_for_permissions(
+         codex_home,
+         read_roots_override,
+         read_roots_include_platform_defaults,
++        additional_read_roots,
+         setup_write_roots_override,
+         deny_read_paths_override,
+         if deny_write_paths_override.is_empty() {
+diff --git a/codex-rs/windows-sandbox-rs/src/unified_exec/backends/elevated.rs b/codex-rs/windows-sandbox-rs/src/unified_exec/backends/elevated.rs
+index 0fd0ba9f560..f91579eac1a 100644
+--- a/codex-rs/windows-sandbox-rs/src/unified_exec/backends/elevated.rs
++++ b/codex-rs/windows-sandbox-rs/src/unified_exec/backends/elevated.rs
+@@ -37,6 +37,7 @@ struct RunnerTransportRequest {
+     spawn_request: SpawnRequest,
+     read_roots_override: Option<Vec<PathBuf>>,
+     read_roots_include_platform_defaults: bool,
++    additional_read_roots: Vec<PathBuf>,
+     write_roots_override: Option<Vec<PathBuf>>,
+     deny_read_paths_override: Vec<PathBuf>,
+     deny_write_paths_override: Vec<PathBuf>,
+@@ -55,6 +56,7 @@ fn spawn_runner_transport_with_retry<T>(
+         &Path,
+         Option<&[PathBuf]>,
+         bool,
++        &[PathBuf],
+         Option<&[PathBuf]>,
+         &[PathBuf],
+         &[PathBuf],
+@@ -82,6 +84,7 @@ fn spawn_runner_transport_with_retry<T>(
+                 &request.codex_home,
+                 request.read_roots_override.as_deref(),
+                 request.read_roots_include_platform_defaults,
++                request.additional_read_roots.as_slice(),
+                 request.write_roots_override.as_deref(),
+                 &request.deny_read_paths_override,
+                 &request.deny_write_paths_override,
+@@ -160,6 +163,7 @@ pub(crate) async fn spawn_windows_sandbox_session_elevated_for_permission_profil
+     timeout_ms: Option<u64>,
+     read_roots_override: Option<&[PathBuf]>,
+     read_roots_include_platform_defaults: bool,
++    additional_read_roots: &[PathBuf],
+     write_roots_override: Option<&[PathBuf]>,
+     deny_read_paths_override: &[AbsolutePathBuf],
+     deny_write_paths_override: &[AbsolutePathBuf],
+@@ -188,6 +192,7 @@ pub(crate) async fn spawn_windows_sandbox_session_elevated_for_permission_profil
+         &command,
+         read_roots_override,
+         read_roots_include_platform_defaults,
++        additional_read_roots,
+         write_roots_override,
+         &deny_read_paths_override,
+         &deny_write_paths_override,
+@@ -219,6 +224,7 @@ pub(crate) async fn spawn_windows_sandbox_session_elevated_for_permission_profil
+         },
+         read_roots_override: read_roots_override.map(<[PathBuf]>::to_vec),
+         read_roots_include_platform_defaults,
++        additional_read_roots: additional_read_roots.to_vec(),
+         write_roots_override: write_roots_override.map(<[PathBuf]>::to_vec),
+         deny_read_paths_override,
+         deny_write_paths_override,
+diff --git a/codex-rs/windows-sandbox-rs/src/unified_exec/backends/elevated_tests.rs b/codex-rs/windows-sandbox-rs/src/unified_exec/backends/elevated_tests.rs
+index 7a3a8c3cf26..aef9e23e68e 100644
+--- a/codex-rs/windows-sandbox-rs/src/unified_exec/backends/elevated_tests.rs
++++ b/codex-rs/windows-sandbox-rs/src/unified_exec/backends/elevated_tests.rs
+@@ -40,6 +40,7 @@ struct RefreshObservation {
+     codex_home: PathBuf,
+     read_roots_override: Option<Vec<PathBuf>>,
+     read_roots_include_platform_defaults: bool,
++    additional_read_roots: Vec<PathBuf>,
+     write_roots_override: Option<Vec<PathBuf>>,
+     deny_read_paths_override: Vec<PathBuf>,
+     deny_write_paths_override: Vec<PathBuf>,
+@@ -87,6 +88,7 @@ fn runner_transport_request() -> RunnerTransportRequest {
+         },
+         read_roots_override: Some(vec![PathBuf::from(r"C:\workspace\read")]),
+         read_roots_include_platform_defaults: true,
++        additional_read_roots: vec![PathBuf::from(r"C:\Users\me\AppData\Local\Programs\niu")],
+         write_roots_override: Some(vec![PathBuf::from(r"C:\workspace\write")]),
+         deny_read_paths_override: vec![PathBuf::from(r"C:\secrets")],
+         deny_write_paths_override: vec![PathBuf::from(r"C:\workspace\.codex")],
+@@ -107,6 +109,7 @@ fn retry_uses_original_unified_exec_request_and_stops_after_second_failure() {
+         codex_home: request.codex_home.clone(),
+         read_roots_override: request.read_roots_override.clone(),
+         read_roots_include_platform_defaults: true,
++        additional_read_roots: request.additional_read_roots.clone(),
+         write_roots_override: request.write_roots_override.clone(),
+         deny_read_paths_override: request.deny_read_paths_override.clone(),
+         deny_write_paths_override: request.deny_write_paths_override.clone(),
+@@ -146,6 +149,7 @@ fn retry_uses_original_unified_exec_request_and_stops_after_second_failure() {
+          codex_home,
+          read_roots_override,
+          read_roots_include_platform_defaults,
++         additional_read_roots,
+          write_roots_override,
+          deny_read_paths_override,
+          deny_write_paths_override,
+@@ -158,6 +162,7 @@ fn retry_uses_original_unified_exec_request_and_stops_after_second_failure() {
+                 codex_home: codex_home.to_path_buf(),
+                 read_roots_override: read_roots_override.map(<[PathBuf]>::to_vec),
+                 read_roots_include_platform_defaults,
++                additional_read_roots: additional_read_roots.to_vec(),
+                 write_roots_override: write_roots_override.map(<[PathBuf]>::to_vec),
+                 deny_read_paths_override: deny_read_paths_override.to_vec(),
+                 deny_write_paths_override: deny_write_paths_override.to_vec(),
+@@ -247,7 +252,7 @@ fn unified_exec_logon_1056_retries_original_request_and_runs_command_once() {
+                 .current_dir(&spawn_request.cwd)
+                 .status()?)
+         },
+-        |_, _, _, _, _, _, _, _, _, _, _| panic!("1056 must never refresh credentials"),
++        |_, _, _, _, _, _, _, _, _, _, _, _| panic!("1056 must never refresh credentials"),
+     )
+     .expect("unified exec should recover from runner logon 1056");
+     assert!(status.success());
+diff --git a/codex-rs/windows-sandbox-rs/src/unified_exec/mod.rs b/codex-rs/windows-sandbox-rs/src/unified_exec/mod.rs
+index 4f8b43ecdd1..a1ccc36788c 100644
+--- a/codex-rs/windows-sandbox-rs/src/unified_exec/mod.rs
++++ b/codex-rs/windows-sandbox-rs/src/unified_exec/mod.rs
+@@ -39,6 +39,7 @@ pub struct WindowsSandboxSessionRequest<'a> {
+     pub timeout_ms: Option<u64>,
+     pub read_roots_override: Option<&'a [PathBuf]>,
+     pub read_roots_include_platform_defaults: bool,
++    pub additional_read_roots: &'a [PathBuf],
+     pub write_roots_override: Option<&'a [PathBuf]>,
+     pub deny_read_paths_override: &'a [AbsolutePathBuf],
+     pub deny_write_paths_override: &'a [AbsolutePathBuf],
+@@ -70,6 +71,7 @@ pub(crate) async fn spawn_windows_sandbox_session_with_desktop(
+             request.timeout_ms,
+             request.read_roots_override,
+             request.read_roots_include_platform_defaults,
++            request.additional_read_roots,
+             request.write_roots_override,
+             request.deny_read_paths_override,
+             request.deny_write_paths_override,
+@@ -147,6 +149,7 @@ pub async fn spawn_windows_sandbox_session_elevated_for_permission_profile(
+     timeout_ms: Option<u64>,
+     read_roots_override: Option<&[PathBuf]>,
+     read_roots_include_platform_defaults: bool,
++    additional_read_roots: &[PathBuf],
+     write_roots_override: Option<&[PathBuf]>,
+     deny_read_paths_override: &[AbsolutePathBuf],
+     deny_write_paths_override: &[AbsolutePathBuf],
+@@ -166,6 +169,7 @@ pub async fn spawn_windows_sandbox_session_elevated_for_permission_profile(
+         timeout_ms,
+         read_roots_override,
+         read_roots_include_platform_defaults,
++        additional_read_roots,
+         write_roots_override,
+         deny_read_paths_override,
+         deny_write_paths_override,
+diff --git a/codex-rs/windows-sandbox-rs/src/unified_exec/tests.rs b/codex-rs/windows-sandbox-rs/src/unified_exec/tests.rs
+index d69aa0f6320..5ebfae634d1 100644
+--- a/codex-rs/windows-sandbox-rs/src/unified_exec/tests.rs
++++ b/codex-rs/windows-sandbox-rs/src/unified_exec/tests.rs
+@@ -270,6 +270,7 @@ fn restricted_token_rejects_managed_network_before_spawn() {
+             timeout_ms: None,
+             read_roots_override: None,
+             read_roots_include_platform_defaults: false,
++            additional_read_roots: &[],
+             write_roots_override: None,
+             deny_read_paths_override: &[],
+             deny_write_paths_override: &[],
+@@ -355,6 +356,7 @@ fn elevated_non_tty_cmd_forwards_env_output_and_exit() {
+             Some(5_000),
+             /*read_roots_override*/ None,
+             /*read_roots_include_platform_defaults*/ true,
++            /*additional_read_roots*/ &[],
+             /*write_roots_override*/ None,
+             &[],
+             &[],
+@@ -410,6 +412,7 @@ fn registered_non_tty_cmd_forwards_env_output_and_exit() {
+             Some(5_000),
+             /*read_roots_override*/ None,
+             /*read_roots_include_platform_defaults*/ true,
++            /*additional_read_roots*/ &[],
+             /*write_roots_override*/ None,
+             &[],
+             &[],
+diff --git a/codex-rs/windows-sandbox-rs/src/wrapper.rs b/codex-rs/windows-sandbox-rs/src/wrapper.rs
+index c449505f45c..d24e9a38d01 100644
+--- a/codex-rs/windows-sandbox-rs/src/wrapper.rs
++++ b/codex-rs/windows-sandbox-rs/src/wrapper.rs
+@@ -34,6 +34,7 @@ pub const CODEX_WINDOWS_SANDBOX_ARG1: &str = "--run-as-windows-sandbox";
+ 
+ const COMMAND_CWD_FLAG: &str = "--command-cwd";
+ const CODEX_HOME_FLAG: &str = "--codex-home";
++const ADDITIONAL_READ_ROOTS_JSON_FLAG: &str = "--additional-read-roots-json";
+ const DENY_READ_PATHS_JSON_FLAG: &str = "--deny-read-paths-json";
+ const DENY_WRITE_PATHS_JSON_FLAG: &str = "--deny-write-paths-json";
+ const ENV_JSON_FLAG: &str = "--env-json";
+@@ -61,6 +62,7 @@ pub fn create_windows_sandbox_command_args_for_permission_profile(
+     proxy_settings_mode: crate::WindowsSandboxProxySettingsMode,
+     read_roots_override: Option<&[PathBuf]>,
+     read_roots_include_platform_defaults: bool,
++    additional_read_roots: &[PathBuf],
+     write_roots_override: Option<&[PathBuf]>,
+     deny_read_paths_override: &[AbsolutePathBuf],
+     deny_write_paths_override: &[AbsolutePathBuf],
+@@ -224,6 +226,13 @@ pub fn create_windows_sandbox_command_args_for_permission_profile(
+     if read_roots_include_platform_defaults {
+         args.push(READ_ROOTS_INCLUDE_PLATFORM_DEFAULTS_FLAG.to_string());
+     }
++    if !additional_read_roots.is_empty() {
++        push_json_arg(
++            &mut args,
++            ADDITIONAL_READ_ROOTS_JSON_FLAG,
++            &additional_read_roots,
++        );
++    }
+     if let Some(write_roots_override) = write_roots_override {
+         push_json_arg(&mut args, WRITE_ROOTS_JSON_FLAG, &write_roots_override);
+     }
+@@ -308,6 +317,7 @@ struct WindowsSandboxWrapperRequest {
+     proxy_settings_mode: crate::WindowsSandboxProxySettingsMode,
+     read_roots_override: Option<Vec<PathBuf>>,
+     read_roots_include_platform_defaults: bool,
++    additional_read_roots: Vec<PathBuf>,
+     write_roots_override: Option<Vec<PathBuf>>,
+     deny_read_paths_override: Vec<AbsolutePathBuf>,
+     deny_write_paths_override: Vec<AbsolutePathBuf>,
+@@ -333,6 +343,7 @@ async fn run_windows_sandbox_wrapper_request(request: WindowsSandboxWrapperReque
+             timeout_ms: None,
+             read_roots_override: request.read_roots_override.as_deref(),
+             read_roots_include_platform_defaults: request.read_roots_include_platform_defaults,
++            additional_read_roots: request.additional_read_roots.as_slice(),
+             write_roots_override: request.write_roots_override.as_deref(),
+             deny_read_paths_override: request.deny_read_paths_override.as_slice(),
+             deny_write_paths_override: request.deny_write_paths_override.as_slice(),
+@@ -360,6 +371,7 @@ fn parse_windows_sandbox_wrapper_args(args: Vec<String>) -> Result<WindowsSandbo
+     let mut proxy_settings_mode = crate::WindowsSandboxProxySettingsMode::Reconcile;
+     let mut read_roots_override = None;
+     let mut read_roots_include_platform_defaults = false;
++    let mut additional_read_roots = Vec::new();
+     let mut write_roots_override = None;
+     let mut deny_read_paths_override = Vec::new();
+     let mut deny_write_paths_override = Vec::new();
+@@ -413,6 +425,9 @@ fn parse_windows_sandbox_wrapper_args(args: Vec<String>) -> Result<WindowsSandbo
+                 read_roots_override =
+                     Some(json_flag_value(next_flag_value(&mut args, &arg)?, &arg)?);
+             }
++            ADDITIONAL_READ_ROOTS_JSON_FLAG => {
++                additional_read_roots = json_flag_value(next_flag_value(&mut args, &arg)?, &arg)?;
++            }
+             WRITE_ROOTS_JSON_FLAG => {
+                 write_roots_override =
+                     Some(json_flag_value(next_flag_value(&mut args, &arg)?, &arg)?);
+@@ -453,6 +468,7 @@ fn parse_windows_sandbox_wrapper_args(args: Vec<String>) -> Result<WindowsSandbo
+         proxy_settings_mode,
+         read_roots_override,
+         read_roots_include_platform_defaults,
++        additional_read_roots,
+         write_roots_override,
+         deny_read_paths_override,
+         deny_write_paths_override,
+diff --git a/codex-rs/windows-sandbox-rs/src/wrapper_tests.rs b/codex-rs/windows-sandbox-rs/src/wrapper_tests.rs
+index e68299e068f..f68747351dc 100644
+--- a/codex-rs/windows-sandbox-rs/src/wrapper_tests.rs
++++ b/codex-rs/windows-sandbox-rs/src/wrapper_tests.rs
+@@ -7,6 +7,7 @@ use codex_protocol::models::PermissionProfile;
+ use codex_utils_absolute_path::AbsolutePathBuf;
+ use pretty_assertions::assert_eq;
+ 
++use super::ADDITIONAL_READ_ROOTS_JSON_FLAG;
+ use super::CODEX_HOME_FLAG;
+ use super::CODEX_WINDOWS_SANDBOX_ARG1;
+ use super::COMMAND_CWD_FLAG;
+@@ -56,6 +57,7 @@ fn large_deny_list_uses_environment_without_changing_the_request() {
+         crate::WindowsSandboxProxySettingsMode::Preserve,
+         /*read_roots_override*/ None,
+         /*read_roots_include_platform_defaults*/ true,
++        /*additional_read_roots*/ &[],
+         /*write_roots_override*/ None,
+         &paths,
+         &paths,
+@@ -104,6 +106,7 @@ fn windows_wrapper_args_round_trip() {
+     let mut env = HashMap::from([("Path".to_string(), r"C:\Windows\System32".to_string())]);
+     let permission_profile = PermissionProfile::read_only();
+     let read_roots_override = vec![PathBuf::from(r"C:\read")];
++    let additional_read_roots = vec![PathBuf::from(r"C:\Users\me\AppData\Local\Programs\niu")];
+     let write_roots_override = vec![PathBuf::from(r"C:\write")];
+     let deny_read_paths_override = vec![
+         AbsolutePathBuf::from_absolute_path(Path::new(r"C:\blocked-read"))
+@@ -129,6 +132,7 @@ fn windows_wrapper_args_round_trip() {
+         crate::WindowsSandboxProxySettingsMode::Preserve,
+         Some(read_roots_override.as_slice()),
+         /*read_roots_include_platform_defaults*/ true,
++        additional_read_roots.as_slice(),
+         Some(write_roots_override.as_slice()),
+         deny_read_paths_override.as_slice(),
+         deny_write_paths_override.as_slice(),
+@@ -148,6 +152,7 @@ fn windows_wrapper_args_round_trip() {
+     assert!(args.contains(&PRESERVE_PROXY_SETTINGS_FLAG.to_string()));
+     assert!(args.contains(&READ_ROOTS_JSON_FLAG.to_string()));
+     assert!(args.contains(&READ_ROOTS_INCLUDE_PLATFORM_DEFAULTS_FLAG.to_string()));
++    assert!(args.contains(&ADDITIONAL_READ_ROOTS_JSON_FLAG.to_string()));
+     assert!(args.contains(&WRITE_ROOTS_JSON_FLAG.to_string()));
+     assert!(args.contains(&DENY_READ_PATHS_JSON_FLAG.to_string()));
+     assert!(args.contains(&DENY_WRITE_PATHS_JSON_FLAG.to_string()));
+@@ -181,6 +186,7 @@ fn windows_wrapper_args_round_trip() {
+     );
+     assert_eq!(parsed.read_roots_override, Some(read_roots_override));
+     assert_eq!(parsed.read_roots_include_platform_defaults, true);
++    assert_eq!(parsed.additional_read_roots, additional_read_roots);
+     assert_eq!(parsed.write_roots_override, Some(write_roots_override));
+     assert_eq!(parsed.deny_read_paths_override, deny_read_paths_override);
+     assert_eq!(parsed.deny_write_paths_override, deny_write_paths_override);
+diff --git a/scripts/niu/sync-upstream.sh b/scripts/niu/sync-upstream.sh
+new file mode 100755
+index 00000000000..2e81faa6cd3
+--- /dev/null
++++ b/scripts/niu/sync-upstream.sh
+@@ -0,0 +1,231 @@
++#!/usr/bin/env bash
++# Keep this fork in step with upstream openai/codex.
++#
++# The fork's delta is deliberately small (a shell type, its detection, parsing
++# and safety rules, and the sandbox plumbing). The job of this script is to make
++# that delta visible, reproducible, and provably applied to a current upstream.
++#
++# Subcommands:
++#   pin      record the upstream commit this fork is currently based on
++#   drift    show how far behind upstream main is, and what changed upstream
++#   rebase   fetch upstream and replay the fork's commits on top of it
++#   export   write the delta to patches/niu/ as a mail-formatted series
++#   check    apply the exported patches to a pristine upstream checkout
++#            (git apply -3) and report conflicts without touching this tree
++#
++# Set UPSTREAM_TAG to the next release tag before rebasing.
++# Use an explicitly empty UPSTREAM_TAG to compare against upstream main.
++# Typical loop after an upstream release:
++#   scripts/niu/sync-upstream.sh drift
++#   scripts/niu/sync-upstream.sh rebase
++#   scripts/niu/sync-upstream.sh export
++#   scripts/niu/sync-upstream.sh check
++#   scripts/niu/sync-upstream.sh pin
++#
++# HTTP proxy: on networks where GitHub needs one, configure it once per clone,
++# otherwise every fetch here fails with "remote helper 'https' aborted session":
++#   git config http.proxy http://127.0.0.1:65532
++
++set -euo pipefail
++
++SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
++REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
++cd "$REPO_ROOT"
++
++UPSTREAM_REMOTE="${UPSTREAM_REMOTE:-upstream}"
++UPSTREAM_BRANCH="${UPSTREAM_BRANCH:-main}"
++PATCH_DIR="patches/niu"
++PIN_FILE="patches/UPSTREAM"
++if [ -z "${UPSTREAM_TAG+x}" ] && [ -f "$PIN_FILE" ]; then
++  UPSTREAM_TAG="$(sed -n 's/^tag=//p' "$PIN_FILE")"
++fi
++if [ -n "${UPSTREAM_TAG:-}" ]; then
++  UPSTREAM_REF="refs/tags/$UPSTREAM_TAG"
++else
++  UPSTREAM_REF="$UPSTREAM_REMOTE/$UPSTREAM_BRANCH"
++fi
++BRANCH="$(git rev-parse --abbrev-ref HEAD)"
++
++die() { printf 'error: %s\n' "$*" >&2; exit 1; }
++
++require_upstream() {
++  git remote get-url "$UPSTREAM_REMOTE" >/dev/null 2>&1 \
++    || die "no '$UPSTREAM_REMOTE' remote; add it with: git remote add upstream https://github.com/openai/codex.git"
++}
++
++# Files where the fork changes behaviour upstream also changes. Conflicts here
++# are expected, and a stale patch here is a safety problem rather than a
++# cosmetic one: upstream keeps adding dangerous-command rules.
++HOT_FILES=(
++  codex-rs/shell-command/src/shell_detect.rs
++  codex-rs/shell-command/src/bash.rs
++  codex-rs/shell-command/src/parse_command.rs
++  codex-rs/shell-command/src/command_safety/is_safe_command.rs
++  codex-rs/shell-command/src/command_safety/is_dangerous_command.rs
++)
++
++cmd_fetch() {
++  require_upstream
++  echo "fetching $UPSTREAM_REF (no tags)"
++  echo "note: the first fetch of this repository is large (hundreds of MB)."
++  echo "      fetch again later and it is incremental."
++  if [ -n "${UPSTREAM_TAG:-}" ]; then
++    git fetch --no-tags "$UPSTREAM_REMOTE" tag "$UPSTREAM_TAG"
++  else
++    git fetch --no-tags "$UPSTREAM_REMOTE" "$UPSTREAM_BRANCH"
++  fi
++  echo "now at $(git rev-parse --short "$UPSTREAM_REF")"
++}
++
++cmd_drift() {
++  require_upstream
++  # No fetch here on purpose: fetching this repository is a large operation, so
++  # `fetch` is its own step. Compare against whatever upstream ref exists and
++  # say how old it is.
++  local when
++  when="$(git show -s --format=%cI "$UPSTREAM_REF" 2>/dev/null || echo unknown)"
++  echo "upstream $UPSTREAM_REF : $(git rev-parse --short "$UPSTREAM_REF")  (fetched object date: $when)"
++  echo "branch   $BRANCH : $(git rev-parse --short HEAD)"
++  echo "run 'scripts/niu/sync-upstream.sh fetch' first if that looks stale."
++  echo
++  echo "behind / ahead (upstream...HEAD):"
++  git rev-list --left-right --count "$UPSTREAM_REF...HEAD" | \
++    while read -r behind ahead; do echo "  behind $behind, ahead $ahead"; done
++  echo
++  echo "commits upstream gained since the merge base:"
++  # -n instead of `| head`: pipefail would abort the script on SIGPIPE.
++  git log --oneline -n 15 "$(git merge-base HEAD "$UPSTREAM_REF")..$UPSTREAM_REF"
++  echo
++  echo "upstream commits touching this fork's hot files:"
++  git log --oneline -n 15 "$(git merge-base HEAD "$UPSTREAM_REF")..$UPSTREAM_REF" -- "${HOT_FILES[@]}"
++  echo
++  echo "this fork's delta:"
++  git diff --stat "$UPSTREAM_REF...HEAD" | tail -3
++}
++
++cmd_rebase() {
++  cmd_fetch
++  echo "replaying $(git rev-list --count "$UPSTREAM_REF..HEAD") commit(s) onto $UPSTREAM_REF"
++  git rebase "$UPSTREAM_REF"
++  echo "done. resolve conflicts file by file, then: scripts/niu/sync-upstream.sh export"
++}
++
++cmd_export() {
++  mkdir -p "$PATCH_DIR"
++  rm -f "$PATCH_DIR"/*.patch
++  # Exclude patches/ from the series. It is metadata *about* the delta, not part
++  # of it: including it makes the series self-referential (the commit that writes
++  # these files is itself one of them, so the last file can never be reproduced)
++  # and `check` can then only ever report a three-way merge rather than an exact
++  # apply. Regenerate it locally with `export`/`pin` after applying the series.
++  git format-patch --no-signature --zero-commit \
++    --output-directory "$PATCH_DIR" "$UPSTREAM_REF..HEAD" \
++    -- . ':(exclude)patches' >/dev/null
++  echo "wrote $(ls "$PATCH_DIR"/*.patch | wc -l) patch(es) to $PATCH_DIR"
++  ls -1 "$PATCH_DIR"
++}
++
++cmd_check() {
++  [ -d "$PATCH_DIR" ] || die "$PATCH_DIR does not exist; run export first"
++  local work
++  work="$(mktemp -d)"
++  echo "pristine upstream checkout in $work"
++  git worktree add --quiet --detach "$work/upstream" "$UPSTREAM_REF"
++  local status=0
++  (
++    cd "$work/upstream"
++    # Apply the series in order, one patch at a time. A single `git apply` over
++    # every patch at once cannot work here: two patches in the series may touch
++    # the same file, and the later one's context only exists once the earlier one
++    # has landed.
++    apply_series() {
++      local patch
++      for patch in "$REPO_ROOT/$PATCH_DIR"/*.patch; do
++        git apply ${1:+--3way} "$patch" 2>>"$work/apply.log" || return 1
++      done
++    }
++    reset_tree() {
++      git checkout -- . >/dev/null 2>&1 || true
++      git clean -fdq >/dev/null 2>&1 || true
++    }
++
++    if apply_series; then
++      echo "patches apply exactly to $UPSTREAM_REF"
++    elif { reset_tree; apply_series --3way; }; then
++      echo "patches needed a three-way merge against $UPSTREAM_REF"
++      echo "(same result a rebase would produce; review the diff below)"
++    else
++      echo "PATCH CONFLICT against $UPSTREAM_REF"
++      status=1
++      # The three-way pass may have left conflict markers behind. Re-run with
++      # --reject so the hunks that do fit land and the failures are enumerated
++      # per file. --reject cannot be combined with --3way, so this is
++      # context-only.
++      reset_tree
++      local patch
++      for patch in "$REPO_ROOT/$PATCH_DIR"/*.patch; do
++        git apply --reject "$patch" >>"$work/apply.log" 2>&1 || true
++      done
++      local rejected
++      rejected="$(find . -name '*.rej' -not -path './.git/*' | sed 's|^\./||' | sort)"
++      if [ -n "$rejected" ]; then
++        echo
++        echo "hunks that no longer apply (each needs a manual rebase):"
++        printf '  %s\n' $rejected
++      fi
++    fi
++    # Files the patch touches that upstream moved or removed. These need the
++    # patch re-targeted, not a merge conflict resolved.
++    if grep -E 'No such file or directory|does not exist in index' "$work/apply.log" >/dev/null 2>&1; then
++      echo
++      echo "targets that no longer exist upstream:"
++      grep -E 'No such file or directory|does not exist in index' "$work/apply.log" | sed 's/^/  /'
++    fi
++    local conflicted
++    conflicted="$(git ls-files -u | cut -f2 | sort -u)"
++    if [ -n "$conflicted" ]; then
++      echo
++      echo "conflicted files (a rebase would stop on these):"
++      printf '  %s\n' $conflicted
++    fi
++    echo
++    echo "fork delta as far as it applied:"
++    git diff --stat | tail -5
++    exit $status
++  ) || status=$?
++  git worktree remove --force "$work/upstream" 2>/dev/null || true
++  rm -rf "$work"
++  return $status
++}
++
++cmd_pin() {
++  require_upstream
++  mkdir -p "$(dirname "$PIN_FILE")"
++  local base
++  base="$(git merge-base HEAD "$UPSTREAM_REF")"
++  {
++    echo "# Upstream commit this fork is based on."
++    echo "# Refreshed by scripts/niu/sync-upstream.sh pin after every rebase."
++    echo "repo=https://github.com/openai/codex"
++    echo "branch=$UPSTREAM_BRANCH"
++    if [ -n "${UPSTREAM_TAG:-}" ]; then
++      echo "tag=$UPSTREAM_TAG"
++    fi
++    echo "commit=$base"
++    echo "commit_date=$(git show -s --format=%cI "$base")"
++    # Count only what the series exports: the patches/ artifacts are excluded
++    # from it, so counting them here would make the two drift apart.
++    echo "fork_commits=$(git rev-list --count "$base..HEAD" -- . ':(exclude)patches')"
++  } > "$PIN_FILE"
++  cat "$PIN_FILE"
++}
++
++case "${1:-}" in
++  pin)    cmd_pin ;;
++  fetch)  cmd_fetch ;;
++  drift)  cmd_drift ;;
++  rebase) cmd_rebase ;;
++  export) cmd_export ;;
++  check)  cmd_check ;;
++  *) sed -n '2,34p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 1 ;;
++esac
+diff --git a/scripts/niu/update-wpm-index.ps1 b/scripts/niu/update-wpm-index.ps1
+new file mode 100644
+index 00000000000..316a58704dd
+--- /dev/null
++++ b/scripts/niu/update-wpm-index.ps1
+@@ -0,0 +1,142 @@
++<#
++.SYNOPSIS
++    Update the WPM index entry for the codex package after a release.
++
++.DESCRIPTION
++    Rewrites the `codex` entry in unixwin/wpm-source's index.json so
++    `wpm install codex` gets exactly the artifact this release built: the
++    canonical package zip, with `bin/codex.exe` beside `codex-resources/` and
++    `codex-path/`. The entry is created on the first run.
++
++    The mapping is checked against the archive before the index is written. A
++    mapping for a file the archive does not carry makes an install fail with
++    "extracted path not found", and the opposite mistake - shipping a file
++    nobody maps - silently does nothing; both have happened in this project
++    (unixwin/WinuxCmd#1225).
++
++.PARAMETER IndexPath
++    Path to the wpm-source index.json to edit.
++
++.PARAMETER Version
++    Version of the release being published.
++
++.PARAMETER ZipPath
++    The canonical package zip this release produced.
++
++.PARAMETER ReleaseTag
++    Release tag the zip is attached to.
++
++.PARAMETER Repository
++    Repository holding the release (default unixwin/codex).
++
++.PARAMETER AssetName
++    Asset name inside the release (defaults to the zip file name).
++#>
++param(
++    [Parameter(Mandatory = $true)][string]$IndexPath,
++    [Parameter(Mandatory = $true)][string]$Version,
++    [Parameter(Mandatory = $true)][string]$ZipPath,
++    [Parameter(Mandatory = $true)][string]$ReleaseTag,
++    [Parameter(Mandatory = $false)][string]$Repository = "unixwin/codex",
++    [Parameter(Mandatory = $false)][string]$AssetName = ""
++)
++
++$ErrorActionPreference = "Stop"
++
++if ([string]::IsNullOrWhiteSpace($AssetName)) {
++    $AssetName = Split-Path -Leaf $ZipPath
++}
++
++# `to` is relative to opt/codex/ for a shim-layout package, so the payload keeps
++# the layout the executable expects: codex.exe finds codex-resources/ one level
++# up, exactly as in the npm platform package.
++$files = @(
++    [pscustomobject]@{ from = "bin/codex.exe"; to = "bin/codex.exe" }
++    [pscustomobject]@{ from = "bin/codex-code-mode-host.exe"; to = "bin/codex-code-mode-host.exe" }
++    [pscustomobject]@{ from = "bin/codex-exec-server.exe"; to = "bin/codex-exec-server.exe" }
++    [pscustomobject]@{ from = "codex-resources"; to = "codex-resources"; kind = "dir" }
++    [pscustomobject]@{ from = "codex-path"; to = "codex-path"; kind = "dir" }
++    [pscustomobject]@{ from = "codex-package.json"; to = "codex-package.json" }
++)
++
++function Assert-ArchiveCarries {
++    param(
++        [Parameter(Mandatory = $true)][string]$ArchivePath,
++        [Parameter(Mandatory = $true)][string]$AssetName,
++        [Parameter(Mandatory = $true)][object]$Mappings
++    )
++
++    Add-Type -AssemblyName System.IO.Compression.FileSystem
++    $archive = [System.IO.Compression.ZipFile]::OpenRead($ArchivePath)
++    try {
++        $names = @($archive.Entries | ForEach-Object { $_.FullName })
++        foreach ($mapping in $Mappings) {
++            $leaf = ($mapping.from -split '[\\/]')[-1]
++            $isDirectory = $mapping.PSObject.Properties['kind'] -and $mapping.kind -eq 'dir'
++            $found = if ($isDirectory) {
++                $names | Where-Object { $_ -like "*/$leaf/*" -or $_ -like "$leaf/*" } | Select-Object -First 1
++            }
++            else {
++                $names | Where-Object { $_ -like "*/$leaf" -or $_ -eq $leaf } | Select-Object -First 1
++            }
++            if ($null -eq $found) {
++                throw "$AssetName does not contain '$($mapping.from)' (looked for '$leaf'); the index would map a file the archive does not ship."
++            }
++        }
++    }
++    finally {
++        $archive.Dispose()
++    }
++}
++
++function Set-Or-AddProperty {
++    param(
++        [Parameter(Mandatory = $true)][object]$Target,
++        [Parameter(Mandatory = $true)][string]$Name,
++        [Parameter(Mandatory = $true)][object]$Value
++    )
++
++    if ($null -eq $Target.PSObject.Properties[$Name]) {
++        $Target | Add-Member -NotePropertyName $Name -NotePropertyValue $Value
++    }
++    else {
++        $Target.$Name = $Value
++    }
++}
++
++$index = Get-Content -Raw -LiteralPath $IndexPath | ConvertFrom-Json
++$package = $index.packages | Where-Object { $_.name -eq "codex" } | Select-Object -First 1
++if ($null -eq $package) {
++    $package = [pscustomobject]@{ name = "codex" }
++    $index.packages = @($index.packages) + $package
++    Write-Host "created the codex entry in $IndexPath"
++}
++
++Set-Or-AddProperty -Target $package -Name "version" -Value $Version
++Set-Or-AddProperty -Target $package -Name "kind" -Value "external"
++Set-Or-AddProperty -Target $package -Name "category" -Value "developer"
++Set-Or-AddProperty -Target $package -Name "license" -Value "Apache-2.0"
++Set-Or-AddProperty -Target $package -Name "commands" -Value @("codex")
++Set-Or-AddProperty -Target $package -Name "homepage" -Value "https://github.com/$Repository"
++Set-Or-AddProperty -Target $package -Name "description" -Value (
++    "Codex CLI (unofficial niu build of OpenAI Codex) as a native Windows package: " +
++    "`bin/codex.exe` keeps `codex-resources/` beside itself, so the sandbox helpers " +
++    "resolve as they do in the npm platform package.")
++
++$artifact = [pscustomobject]@{}
++Set-Or-AddProperty -Target $artifact -Name "type" -Value "zip"
++Set-Or-AddProperty -Target $artifact -Name "layout" -Value "shim"
++Set-Or-AddProperty -Target $artifact -Name "sha256" -Value (Get-FileHash -Algorithm SHA256 -LiteralPath $ZipPath).Hash.ToLowerInvariant()
++Set-Or-AddProperty -Target $artifact -Name "size" -Value (Get-Item -LiteralPath $ZipPath).Length
++Set-Or-AddProperty -Target $artifact -Name "urls" -Value @("https://github.com/$Repository/releases/download/$ReleaseTag/$AssetName")
++Set-Or-AddProperty -Target $artifact -Name "files" -Value $files
++
++if ($null -eq $package.PSObject.Properties['artifacts']) {
++    $package | Add-Member -NotePropertyName artifacts -NotePropertyValue ([pscustomobject]@{})
++}
++Set-Or-AddProperty -Target $package.artifacts -Name "windows-x64" -Value $artifact
++
++Assert-ArchiveCarries -ArchivePath $ZipPath -AssetName $AssetName -Mappings $files
++
++$index | ConvertTo-Json -Depth 100 | Set-Content -LiteralPath $IndexPath -Encoding utf8NoBOM
++Write-Host "updated the codex WPM index entry to $Version ($AssetName)"
+diff --git a/scripts/niu/verify-npm-package.sh b/scripts/niu/verify-npm-package.sh
+new file mode 100755
+index 00000000000..682d55365eb
+--- /dev/null
++++ b/scripts/niu/verify-npm-package.sh
+@@ -0,0 +1,163 @@
++#!/usr/bin/env bash
++# Stage, pack, and install-test the @unixwin/codex npm packages.
++#
++# Verifies the thing that actually breaks in practice: a tarball that installs
++# but is missing a binary, a resource, or the launcher's vendor tree.
++#
++# Usage:
++#   scripts/niu/verify-npm-package.sh <version> [vendor-root] [work-dir]
++#
++#   version     npm release version, e.g. 0.163.0-alpha.1
++#   vendor-root directory whose child is the target triple, containing the
++#               canonical package layout (bin/, codex-resources/, codex-path/,
++#               codex-package.json). Build it with:
++#                 python scripts/build_codex_package.py --target x86_64-pc-windows-msvc \
++#                   --variant codex --cargo-profile release \
++#                   --package-dir <vendor-root>/x86_64-pc-windows-msvc --force
++#   work-dir    scratch directory (default: a temp dir)
++#
++# Windows note: the meta package only ships bin/codex.js, so the launcher finds
++# binaries through optionalDependencies or, absent that, its vendored sibling
++# tree. Staging with --vendor-src gives it that tree, which is what makes the
++# local install test meaningful before anything is published.
++
++set -euo pipefail
++
++VERSION="${1:?usage: verify-npm-package.sh <version> [vendor-root] [work-dir]}"
++SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
++REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
++VENDOR_ROOT="${2:-$(mktemp -d)/vendor}"
++WORK_DIR="${3:-$(mktemp -d)}"
++TRIPLE="x86_64-pc-windows-msvc"
++PLATFORM_TAG="win32-x64"
++
++step() { printf '\n=== %s\n' "$1"; }
++
++step "inputs"
++echo "repo        : $REPO_ROOT"
++echo "version     : $VERSION"
++echo "vendor root : $VENDOR_ROOT"
++echo "work dir    : $WORK_DIR"
++echo "platform    : $TRIPLE ($PLATFORM_TAG)"
++
++step "1/6 canonical package layout is complete"
++PKG="$VENDOR_ROOT/$TRIPLE"
++REQUIRED="
++bin/codex.exe
++bin/codex-code-mode-host.exe
++bin/codex-exec-server.exe
++codex-resources/codex-command-runner.exe
++codex-resources/codex-windows-sandbox-setup.exe
++codex-path/rg.exe
++codex-package.json
++"
++missing=0
++for rel in $REQUIRED; do
++  if [ -f "$PKG/$rel" ]; then
++    printf '  ok      %-46s %s bytes\n' "$rel" "$(stat -c '%s' "$PKG/$rel")"
++  else
++    printf '  MISSING %s\n' "$rel"
++    missing=1
++  fi
++done
++[ "$missing" -eq 0 ] || { echo "layout incomplete; refusing to stage"; exit 1; }
++echo "  codex-package.json:"
++cat "$PKG/codex-package.json"
++
++step "2/6 stage the meta package (bin/codex.js + vendor tree)"
++STAGE_META="$WORK_DIR/meta"
++rm -rf "$STAGE_META"; mkdir -p "$STAGE_META"
++python "$REPO_ROOT/codex-cli/scripts/build_npm_package.py" \
++  --package codex \
++  --vendor-src "$VENDOR_ROOT" \
++  --release-version "$VERSION" \
++  --staging-dir "$STAGE_META"
++
++step "3/6 stage the platform package"
++STAGE_PLATFORM="$WORK_DIR/platform"
++rm -rf "$STAGE_PLATFORM"; mkdir -p "$STAGE_PLATFORM"
++python "$REPO_ROOT/codex-cli/scripts/build_npm_package.py" \
++  --package "codex-$PLATFORM_TAG" \
++  --vendor-src "$VENDOR_ROOT" \
++  --release-version "$VERSION" \
++  --staging-dir "$STAGE_PLATFORM"
++
++step "4/6 pack both packages and report what npm will ship"
++(cd "$STAGE_META" && npm pack --json >/dev/null && cp ./*.tgz "$WORK_DIR/")
++(cd "$STAGE_PLATFORM" && npm pack --json >/dev/null && cp ./*.tgz "$WORK_DIR/")
++python - "$WORK_DIR" <<'PY'
++import glob, os, sys, tarfile
++work = sys.argv[1]
++for tgz in sorted(glob.glob(os.path.join(work, "*.tgz"))):
++    with tarfile.open(tgz) as tf:
++        members = [m for m in tf.getmembers() if m.isfile()]
++        total = sum(m.size for m in members)
++    print(f"  {os.path.basename(tgz)}: {len(members)} files, {total/1_000_000:.1f} MB unpacked, "
++          f"{os.path.getsize(tgz)/1_000_000:.1f} MB on the wire")
++    for m in members[:8]:
++        print(f"      {m.name}  {m.size}")
++    if len(members) > 8:
++        print(f"      ... {len(members)-8} more")
++PY
++
++step "5/6 install the meta package and simulate the npm alias optional dependency"
++# The meta package ships only bin/codex.js: its binaries arrive through
++# optionalDependencies as `npm:@unixwin/codex@<version>-win32-x64`, which npm
++# installs under the alias path node_modules/@unixwin/codex-win32-x64/. Nothing
++# is published yet, so unpack the platform tarball to that exact path. This is
++# the same resolution the launcher performs in a real install.
++PROJ="$WORK_DIR/proj"
++rm -rf "$PROJ"; mkdir -p "$PROJ"
++(cd "$PROJ" && npm init -y >/dev/null 2>&1)
++META_TGZ="$(ls "$WORK_DIR"/unixwin-codex-*.tgz | grep -v "$PLATFORM_TAG" | head -1)"
++PLATFORM_TGZ="$(ls "$WORK_DIR"/unixwin-codex-*-"$PLATFORM_TAG".tgz | head -1)"
++[ -n "$META_TGZ" ] && [ -n "$PLATFORM_TGZ" ] || { echo "missing a tarball"; exit 1; }
++(cd "$PROJ" && npm install --omit=optional --no-audit --no-fund "$META_TGZ")
++ALIAS_DIR="$PROJ/node_modules/@unixwin/codex-$PLATFORM_TAG"
++# Unpack with Python's tarfile, not tar. On Windows the runner's temp dir is a
++# native `D:\a\_temp` path, and tar reads the drive colon as a remote host
++# ("Cannot connect to D:"). --force-local and cygpath normalization both still
++# trip over the mixed separators Git Bash produces from `$RUNNER_TEMP/...`.
++# tarfile takes the path natively and is already a dependency of this script.
++rm -rf "$ALIAS_DIR"
++python - "$PLATFORM_TGZ" "$ALIAS_DIR" <<'PY'
++import os
++import shutil
++import sys
++import tarfile
++
++tgz, dest = sys.argv[1], sys.argv[2]
++os.makedirs(dest, exist_ok=True)
++with tarfile.open(tgz) as archive:
++    for member in archive.getmembers():
++        # npm tarballs are rooted at `package/`; the tar call this replaces
++        # used --strip-components=1 to drop that level.
++        if not member.name.startswith("package/"):
++            continue
++        relative = member.name[len("package/"):]
++        if not relative:
++            continue
++        target = os.path.join(dest, *relative.split("/"))
++        if member.isdir():
++            os.makedirs(target, exist_ok=True)
++        elif member.isfile():
++            os.makedirs(os.path.dirname(target), exist_ok=True)
++            with archive.extractfile(member) as source, open(target, "wb") as output:
++                shutil.copyfileobj(source, output)
++        else:
++            print(f"  skipping non-file member: {member.name}")
++PY
++echo "  meta package   : $PROJ/node_modules/@unixwin/codex"
++echo "  platform alias : $ALIAS_DIR ($(find "$ALIAS_DIR" -type f | wc -l) files)"
++echo "  resolved by the launcher:"
++node -e "console.log('    ' + require.resolve('@unixwin/codex-$PLATFORM_TAG/package.json'))" --prefix "$PROJ" 2>/dev/null \
++  || (cd "$PROJ" && node -e "console.log('    ' + require.resolve('@unixwin/codex-$PLATFORM_TAG/package.json'))")
++(cd "$PROJ" && ./node_modules/.bin/codex --version)
++(cd "$PROJ" && ./node_modules/.bin/codex --help 2>&1 | head -3)
++
++step "6/6 publish order reminder"
++printf '  Publish the platform package first, then the meta package:\n'
++printf '    npm publish %s --tag %s\n' "$(basename "$PLATFORM_TGZ")" "$PLATFORM_TAG"
++printf '    npm publish %s --tag latest\n' "$(basename "$META_TGZ")"
++
++printf '\nAll checks passed for %s\n' "$VERSION"

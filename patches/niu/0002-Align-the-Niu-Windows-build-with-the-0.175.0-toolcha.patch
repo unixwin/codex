@@ -1,0 +1,95 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: caomengxuan666 <2507560089@qq.com>
+Date: Fri, 11 Dec 2026 08:25:10 +0800
+Subject: [PATCH 2/2] Align the Niu Windows build with the 0.175.0 toolchain
+
+---
+ .github/workflows/niu-codex-npm-release.yml   |  2 +-
+ .github/workflows/niu-codex-windows-build.yml | 46 +++++++++++--------
+ 2 files changed, 29 insertions(+), 19 deletions(-)
+
+diff --git a/.github/workflows/niu-codex-npm-release.yml b/.github/workflows/niu-codex-npm-release.yml
+index 6097e7ff24a..3783659996d 100644
+--- a/.github/workflows/niu-codex-npm-release.yml
++++ b/.github/workflows/niu-codex-npm-release.yml
+@@ -68,7 +68,7 @@ jobs:
+     steps:
+       - uses: actions/checkout@v4
+ 
+-      - uses: dtolnay/rust-toolchain@1.95.0
++      - uses: dtolnay/rust-toolchain@d124f86f28ff42855784ff3319f48ac182c248f8 # 1.99.1
+         with:
+           targets: x86_64-pc-windows-msvc
+ 
+diff --git a/.github/workflows/niu-codex-windows-build.yml b/.github/workflows/niu-codex-windows-build.yml
+index c0aa7f01e97..e9d42870242 100644
+--- a/.github/workflows/niu-codex-windows-build.yml
++++ b/.github/workflows/niu-codex-windows-build.yml
+@@ -35,7 +35,7 @@ jobs:
+     steps:
+       - uses: actions/checkout@v4
+ 
+-      - uses: dtolnay/rust-toolchain@1.95.0
++      - uses: dtolnay/rust-toolchain@d124f86f28ff42855784ff3319f48ac182c248f8 # 1.99.1
+         with:
+           targets: x86_64-pc-windows-msvc
+ 
+@@ -85,7 +85,17 @@ jobs:
+           restore-keys: |
+             build-msvc-target-windows-x64-v2-
+ 
+-      # Two separate invocations, deliberately: one invocation unifies the feature
++      - name: Configure prebuilt rusty_v8
++        uses: ./.github/actions/setup-rusty-v8
++        with:
++          target: x86_64-pc-windows-msvc
++
++      - name: Configure MSVC environment
++        uses: ./.github/actions/setup-msvc-env
++        with:
++          target: x86_64-pc-windows-msvc
++
++      # Separate invocations, deliberately: one invocation unifies the feature
+       # sets of both packages and the shared dependency build grows with it.
+       # --timings writes the per-unit breakdown so compile time can be told apart
+       # from link time; each invocation overwrites the file, so keep a copy.
+@@ -143,23 +153,23 @@ jobs:
+           $ErrorActionPreference = "Stop"
+           $artifactName = "${{ inputs.artifact_name }}"
+           $releaseDir = Join-Path $env:GITHUB_WORKSPACE "codex-rs\target\x86_64-pc-windows-msvc\release"
+-          $stageRoot = Join-Path $env:RUNNER_TEMP $artifactName
+-          $stageDir = Join-Path $stageRoot $artifactName
+-          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+-
+-          Copy-Item (Join-Path $releaseDir "codex.exe") $stageDir
+-          Copy-Item (Join-Path $releaseDir "codex-code-mode-host.exe") $stageDir
+-          Copy-Item (Join-Path $releaseDir "codex-exec-server.exe") $stageDir
+-          Copy-Item (Join-Path $releaseDir "codex-command-runner.exe") $stageDir
+-          Copy-Item (Join-Path $releaseDir "codex-windows-sandbox-setup.exe") $stageDir
+-          Copy-Item (Join-Path $env:GITHUB_WORKSPACE "README.md") $stageDir
+-          Copy-Item (Join-Path $env:GITHUB_WORKSPACE "RELEASE.md") $stageDir
+-
++          $env:CODEX_REPO_ROOT = $env:GITHUB_WORKSPACE
++          $stageDir = Join-Path $env:RUNNER_TEMP $artifactName
+           $zipPath = Join-Path $env:GITHUB_WORKSPACE "$artifactName.zip"
+-          if (Test-Path $zipPath) {
+-            Remove-Item $zipPath -Force
+-          }
+-          Compress-Archive -Path $stageDir -DestinationPath $zipPath -CompressionLevel Optimal
++          python "$env:GITHUB_WORKSPACE/scripts/build_codex_package.py" `
++            --target x86_64-pc-windows-msvc `
++            --variant codex `
++            --package-dir $stageDir `
++            --archive-output $zipPath `
++            --entrypoint-bin (Join-Path $releaseDir "codex.exe") `
++            --code-mode-host-bin (Join-Path $releaseDir "codex-code-mode-host.exe") `
++            --exec-server-bin (Join-Path $releaseDir "codex-exec-server.exe") `
++            --codex-command-runner-bin (Join-Path $releaseDir "codex-command-runner.exe") `
++            --codex-windows-sandbox-setup-bin (Join-Path $releaseDir "codex-windows-sandbox-setup.exe") `
++            --force
++          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
++          & (Join-Path $stageDir "bin/codex.exe") --version
++          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+           "ZIP_PATH=$zipPath" | Out-File -FilePath $env:GITHUB_ENV -Append
+ 
+       - name: Upload artifact

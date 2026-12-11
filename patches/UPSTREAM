@@ -5,4 +5,4 @@ branch=main
 tag=rust-v0.175.0
 commit=e238de1bcd1053af0d24da373a37391f5dd4df63
 commit_date=2026-12-08T16:10:34-08:00
-fork_commits=1
+fork_commits=2

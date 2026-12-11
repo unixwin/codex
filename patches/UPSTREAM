@@ -1,0 +1,8 @@
+# Upstream commit this fork is based on.
+# Refreshed by scripts/niu/sync-upstream.sh pin after every rebase.
+repo=https://github.com/openai/codex
+branch=main
+tag=rust-v0.177.0
+commit=bc9a4ef2a0554de1e1f8f31733098cf4879efcab
+commit_date=2026-12-10T14:03:51-08:00
+fork_commits=1

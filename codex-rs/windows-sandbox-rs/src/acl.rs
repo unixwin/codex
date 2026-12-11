@@ -840,7 +840,15 @@ pub unsafe fn add_allow_ace(path: &Path, psid: *mut c_void) -> Result<bool> {
 /// # Safety
 /// Caller must ensure `psid` points to a valid SID and `path` refers to an existing file or directory.
 pub unsafe fn add_deny_write_ace(path: &Path, psid: *mut c_void) -> Result<bool> {
-    add_deny_ace(path, psid, DenyAceKind::Write)
+    add_deny_write_aces(path, &[psid])
+}
+
+/// Adds the write-deny rules in one DACL update, so Windows propagates inheritance once.
+///
+/// # Safety
+/// Every entry in `psids` must point to a valid SID and `path` must exist.
+pub(crate) unsafe fn add_deny_write_aces(path: &Path, psids: &[*mut c_void]) -> Result<bool> {
+    add_deny_aces(path, psids, DenyAceKind::Write)
 }
 
 #[derive(Clone, Copy)]
@@ -877,7 +885,7 @@ impl DenyAceKind {
 unsafe fn deny_ace_already_present(
     handle: &std::fs::File,
     path: &Path,
-    psid: *mut c_void,
+    psids: &[*mut c_void],
     kind: DenyAceKind,
 ) -> Result<bool> {
     let (mut p_dacl, mut p_sd) = (std::ptr::null_mut(), std::ptr::null_mut());
@@ -891,15 +899,15 @@ unsafe fn deny_ace_already_present(
         std::ptr::null_mut(),
         &mut p_sd,
     );
-    let result =
-        acl_api_result(path, "GetSecurityInfo", code).map(|()| kind.already_present(p_dacl, psid));
+    let result = acl_api_result(path, "GetSecurityInfo", code)
+        .map(|()| psids.iter().all(|&psid| kind.already_present(p_dacl, psid)));
     if !p_sd.is_null() {
         LocalFree(p_sd as HLOCAL);
     }
     result
 }
 
-unsafe fn add_deny_ace(path: &Path, psid: *mut c_void, kind: DenyAceKind) -> Result<bool> {
+unsafe fn add_deny_aces(path: &Path, psids: &[*mut c_void], kind: DenyAceKind) -> Result<bool> {
     let handle = match OpenOptions::new()
         .access_mode(READ_CONTROL | WRITE_DAC)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
@@ -915,7 +923,7 @@ unsafe fn add_deny_ace(path: &Path, psid: *mut c_void, kind: DenyAceKind) -> Res
             if matches!(kind, DenyAceKind::Read) {
                 ensure_handle_is_not_filesystem_root(&read_handle, path)?;
             }
-            if deny_ace_already_present(&read_handle, path, psid, kind)? {
+            if deny_ace_already_present(&read_handle, path, psids, kind)? {
                 return Ok(false);
             }
             return Err(write_error)
@@ -946,23 +954,33 @@ unsafe fn add_deny_ace(path: &Path, psid: *mut c_void, kind: DenyAceKind) -> Res
             path.display()
         ));
     }
-    let result = if kind.already_present(p_dacl, psid) {
+    let entries: Vec<_> = psids
+        .iter()
+        .copied()
+        .filter(|&psid| !kind.already_present(p_dacl, psid))
+        .map(|psid| EXPLICIT_ACCESS_W {
+            grfAccessPermissions: kind.mask(),
+            grfAccessMode: DENY_ACCESS,
+            grfInheritance: CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE,
+            Trustee: TRUSTEE_W {
+                pMultipleTrustee: std::ptr::null_mut(),
+                MultipleTrusteeOperation: 0,
+                TrusteeForm: TRUSTEE_IS_SID,
+                TrusteeType: TRUSTEE_IS_UNKNOWN,
+                ptstrName: psid as *mut u16,
+            },
+        })
+        .collect();
+    let result = if entries.is_empty() {
         Ok(false)
     } else {
-        let trustee = TRUSTEE_W {
-            pMultipleTrustee: std::ptr::null_mut(),
-            MultipleTrusteeOperation: 0,
-            TrusteeForm: TRUSTEE_IS_SID,
-            TrusteeType: TRUSTEE_IS_UNKNOWN,
-            ptstrName: psid as *mut u16,
-        };
-        let mut explicit: EXPLICIT_ACCESS_W = std::mem::zeroed();
-        explicit.grfAccessPermissions = kind.mask();
-        explicit.grfAccessMode = DENY_ACCESS;
-        explicit.grfInheritance = CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE;
-        explicit.Trustee = trustee;
         let mut p_new_dacl: *mut ACL = std::ptr::null_mut();
-        let code2 = SetEntriesInAclW(1, &explicit, p_dacl, &mut p_new_dacl);
+        let code2 = SetEntriesInAclW(
+            entries.len() as u32,
+            entries.as_ptr(),
+            p_dacl,
+            &mut p_new_dacl,
+        );
         let result = if let Err(err) = acl_api_result(path, "SetEntriesInAclW", code2) {
             Err(err)
         } else {
@@ -1020,7 +1038,7 @@ fn ensure_handle_is_not_filesystem_root(handle: &std::fs::File, path: &Path) -> 
 /// # Safety
 /// Caller must ensure `psid` points to a valid SID and `path` refers to an existing file or directory.
 pub unsafe fn add_deny_read_ace(path: &Path, psid: *mut c_void) -> Result<bool> {
-    add_deny_ace(path, psid, DenyAceKind::Read)
+    add_deny_aces(path, &[psid], DenyAceKind::Read)
 }
 
 #[cfg(test)]

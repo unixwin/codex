@@ -13,8 +13,8 @@ use crate::SetupErrorCode;
 use crate::SetupErrorReport;
 use crate::SetupFailure;
 use crate::SetupRuntime;
+use crate::acl::add_deny_write_aces;
 use crate::acquire_sandbox_setup_lock;
-use crate::add_deny_write_ace;
 use crate::convert_string_sid_to_sid;
 use crate::ensure_allow_mask_aces_with_inheritance;
 use crate::ensure_allow_write_aces;
@@ -38,6 +38,7 @@ use crate::setup_error_path;
 use crate::setup_log_writer;
 use crate::string_from_sid_bytes;
 use crate::sync_persistent_deny_read_acls;
+use crate::token::LocalSid;
 use crate::to_wide;
 use crate::workspace_write_cap_sid_for_root;
 use crate::workspace_write_root_overlaps_path;
@@ -1227,33 +1228,25 @@ fn run_setup_full(payload: &Payload, log: &mut dyn Write, sbx_dir: &Path) -> Res
             &payload.write_roots,
             path,
         )?;
-        for deny_sid_str in deny_sid_strs {
-            let deny_psid = unsafe {
-                convert_string_sid_to_sid(&deny_sid_str)
-                    .ok_or_else(|| anyhow::anyhow!("convert deny capability SID failed"))?
-            };
-
-            match unsafe { add_deny_write_ace(path, deny_psid) } {
-                Ok(true) => {
-                    log_line(
-                        log,
-                        &format!("applied deny ACE to protect {}", path.display()),
-                    )?;
-                }
-                Ok(false) => {}
-                Err(err) => {
-                    record_acl_failure(
-                        &mut refresh_errors,
-                        WriteAclOperation::Deny,
-                        path,
-                        &err,
-                        |message| log_line(log, message),
-                    )?;
-                }
-            }
-            unsafe {
-                LocalFree(deny_psid as HLOCAL);
-            }
+        let deny_sids = deny_sid_strs
+            .iter()
+            .map(|sid| LocalSid::from_string(sid))
+            .collect::<Result<Vec<_>>>()
+            .context("convert deny capability SID failed")?;
+        let deny_psids: Vec<_> = deny_sids.iter().map(LocalSid::as_ptr).collect();
+        match unsafe { add_deny_write_aces(path, &deny_psids) } {
+            Ok(true) => log_line(
+                log,
+                &format!("applied deny ACEs to protect {}", path.display()),
+            )?,
+            Ok(false) => {}
+            Err(err) => record_acl_failure(
+                &mut refresh_errors,
+                WriteAclOperation::Deny,
+                path,
+                &err,
+                |message| log_line(log, message),
+            )?,
         }
     }
 

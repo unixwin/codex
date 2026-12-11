@@ -66,10 +66,38 @@ fn existing_deny_ace_is_visible_without_write_dac() {
     let path = target.path();
     let psid = sid.as_ptr();
     assert!(unsafe { super::add_deny_read_ace(path, psid) }.expect("add deny ACE"));
-    let already_present =
-        unsafe { deny_ace_already_present(target.as_file(), path, psid, super::DenyAceKind::Read) }
-            .expect("read existing deny ACE");
+    let already_present = unsafe {
+        deny_ace_already_present(target.as_file(), path, &[psid], super::DenyAceKind::Read)
+    }
+    .expect("read existing deny ACE");
     assert!(already_present);
+}
+
+#[test]
+fn batched_write_denies_inherit_to_existing_children() {
+    let parent = tempfile::tempdir().expect("parent directory");
+    let child = parent.path().join("child");
+    std::fs::create_dir(&child).expect("child directory");
+    let first = LocalSid::from_string("S-1-5-21-10-20-30-40").expect("first SID");
+    let second = LocalSid::from_string("S-1-5-21-10-20-30-41").expect("second SID");
+    let psids = [first.as_ptr(), second.as_ptr()];
+
+    assert!(unsafe { super::add_deny_write_aces(parent.path(), &psids) }.expect("add deny rules"));
+    let child_handle = OpenOptions::new()
+        .access_mode(READ_CONTROL)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(&child)
+        .expect("open child");
+    assert!(
+        unsafe {
+            deny_ace_already_present(&child_handle, &child, &psids, super::DenyAceKind::Write)
+        }
+        .expect("read inherited rules")
+    );
+    assert!(
+        !unsafe { super::add_deny_write_aces(parent.path(), &psids) }
+            .expect("refresh existing rules")
+    );
 }
 
 #[test]

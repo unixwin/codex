@@ -199,7 +199,7 @@ impl HookEnvironmentExecutor for EnvironmentCommandExecutor {
             // JSON is one line: read precisely that line, then give the hook a pipe that reaches EOF.
             let script = match shell.shell_type {
                 // Start the hook on a new line so a leading `(` doesn't become Bash's arithmetic `((`.
-                ShellType::Sh | ShellType::Bash | ShellType::Zsh => format!(
+                ShellType::Sh | ShellType::Bash | ShellType::Zsh | ShellType::Niu => format!(
                     "IFS= read -r codex_hook_input; printf '%s' \"$codex_hook_input\" | (\n{command}\n)"
                 ),
                 // A script block can reset `$?`. Run the hook at the top level and preserve its

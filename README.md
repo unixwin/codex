@@ -3,15 +3,15 @@
 This branch makes NiuBash a first-class Windows shell for Codex CLI.
 
 - Detects `niu` and `niu.exe` as a stable shell type.
-- Prefers NiuBash on Windows when it is installed, then falls back to
-  PowerShell and `cmd.exe`.
+- Prefers NiuBash on Windows, including when Desktop provides PowerShell.
+  Falls back to Desktop PowerShell, system PowerShell, then `cmd.exe`.
 - Runs NiuBash commands with `niu -C <script>` for profile-aware sessions
   and `niu -c <script>` for plain non-login execution.
 - Reuses the existing bash-like parsing, safety checks, approval
   canonicalization, and `apply_patch` interception paths.
 
 Install NiuBash from the
-[NiuBash releases page](https://github.com/caomengxuan666/dsh-niu/releases), make sure
+[NiuBash releases page](https://github.com/unixwin/niubash/releases), make sure
 `niu.exe` is on `PATH`, then run Codex normally on Windows. See
 [`RELEASE.md`](RELEASE.md) for the manual release notes and asset checklist for
 this fork.

@@ -1,8 +1,19 @@
 # NiuBash Codex Release
 
-This file is the manual release checklist for the `niu-first-class-shell`
-branch. It intentionally does not add GitHub Actions or local build automation;
-use existing release assets from the NiuBash project when publishing this fork.
+## 0.180.0
+
+This build tracks [OpenAI Codex rust-v0.180.0](https://github.com/openai/codex/releases/tag/rust-v0.180.0)
+at `cc8ab2ea5654c15673ca3095fee461c88429a0c3`. The fork tag is
+`codex-v0.180.0`. The Windows x64 package is
+`niu-codex-0.180.0-windows-x86_64.zip`.
+
+- Windows now selects NiuBash first even when Desktop supplies a valid
+  `CODEX_POWERSHELL_PATH`. Without NiuBash, Codex still checks Desktop's
+  PowerShell before falling back to the system shell.
+- Windows sandbox refresh includes the shell and helper directories in
+  launch-time read requests, subject to the upstream policy filters.
+  The fork retains batched write-deny ACL updates.
+- The full patch series and upstream commit are recorded under `patches/`.
 
 ## Scope
 
@@ -44,8 +55,8 @@ exercised against prebuilt binaries.
 
 - Build the Windows x64 zip either locally or with the
   `niu-codex-windows-build` workflow (manual dispatch).
-- Name the release and tag `niu-codex-preview-<YYYYMMDD>` and the asset
-  `niu-codex-preview-<YYYYMMDD>-windows-x86_64.zip`.
+- Name the release and tag `codex-v<version>` and the asset
+  `niu-codex-<version>-windows-x86_64.zip`.
 - The zip is the canonical package directory, which
   `scripts/build_codex_package.py` produces and validates
   (`scripts/codex_package/layout.py` refuses to validate a package that is
@@ -151,11 +162,11 @@ instead of routing command execution through PowerShell by default.
 
 ### Assets
 
-- `niu-codex-preview-<YYYYMMDD>-windows-x86_64.zip` — Codex CLI plus the
+- `niu-codex-<version>-windows-x86_64.zip` — Codex CLI plus the
   Windows sandbox helpers (`codex-command-runner.exe`,
   `codex-windows-sandbox-setup.exe`), built from this branch.
 - The NiuBash shell runtime itself is installed separately from the
-  [NiuBash releases page](https://github.com/caomengxuan666/dsh-niu/releases).
+  [NiuBash releases page](https://github.com/unixwin/niubash/releases).
 
 ### Notes
 

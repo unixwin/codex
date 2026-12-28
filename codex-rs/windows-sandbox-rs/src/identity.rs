@@ -286,13 +286,8 @@ pub fn require_logon_sandbox_creds(
     } else if additional_read_roots.is_empty() {
         None
     } else {
-        let mut roots = crate::setup::gather_read_roots(
-            command_cwd,
-            permissions,
-            env_map,
-            codex_home,
-            runtime,
-        );
+        let mut roots =
+            crate::setup::gather_read_roots(command_cwd, permissions, env_map, codex_home, runtime);
         roots.extend_from_slice(additional_read_roots);
         Some(roots)
     };

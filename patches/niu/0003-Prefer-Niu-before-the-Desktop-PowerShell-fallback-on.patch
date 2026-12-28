@@ -1,0 +1,105 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: caomengxuan666 <114896873+caomengxuan666@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 13:12:53 +0800
+Subject: [PATCH 3/4] Prefer Niu before the Desktop PowerShell fallback on
+ Windows
+
+---
+ codex-rs/shell-command/src/shell_detect.rs | 66 +++++++++++++++-------
+ 1 file changed, 45 insertions(+), 21 deletions(-)
+
+diff --git a/codex-rs/shell-command/src/shell_detect.rs b/codex-rs/shell-command/src/shell_detect.rs
+index db9108da160..daf9d830513 100644
+--- a/codex-rs/shell-command/src/shell_detect.rs
++++ b/codex-rs/shell-command/src/shell_detect.rs
+@@ -453,23 +453,32 @@ fn is_windows_image(path: &std::path::Path) -> bool {
+     }
+ }
+ 
++#[cfg(windows)]
++fn default_windows_shell(niu: Option<DetectedShell>, desktop: Option<PathBuf>) -> DetectedShell {
++    // Desktop supplies its bundled PowerShell even when Niu is installed.
++    if let Some(shell) = niu {
++        return shell;
++    }
++    if let Some(path) = desktop
++        && is_desktop_powershell_path(&path)
++        && !targets_inaccessible_windows_apps_powershell(&path)
++        && is_windows_image(&path)
++    {
++        return DetectedShell {
++            shell_type: ShellType::PowerShell,
++            shell_path: path,
++        };
++    }
++    get_shell(ShellType::PowerShell).unwrap_or_else(ultimate_fallback_shell)
++}
++
+ pub fn default_user_shell_from_path(user_shell_path: Option<PathBuf>) -> DetectedShell {
+-    if cfg!(windows) {
+-        #[cfg(windows)]
+-        if let Some(path) = user_shell_path
+-            && is_desktop_powershell_path(&path)
+-            && !targets_inaccessible_windows_apps_powershell(&path)
+-            && is_windows_image(&path)
+-        {
+-            return DetectedShell {
+-                shell_type: ShellType::PowerShell,
+-                shell_path: path,
+-            };
+-        }
+-        get_shell(ShellType::Niu)
+-            .or_else(|| get_shell(ShellType::PowerShell))
+-            .unwrap_or_else(ultimate_fallback_shell)
+-    } else {
++    #[cfg(windows)]
++    {
++        default_windows_shell(get_shell(ShellType::Niu), user_shell_path)
++    }
++    #[cfg(not(windows))]
++    {
+         let user_default_shell = user_shell_path
+             .and_then(|shell| detect_shell_type(&shell))
+             .and_then(get_shell);
+@@ -506,21 +515,36 @@ mod tests {
+             assert!(!is_desktop_powershell_path(std::path::Path::new(path)));
+         }
+         let path = dir.path().join("PwSh.EXE");
+-        let fallback = default_user_shell_from_path(None);
+-        assert_eq!(default_user_shell_from_path(Some(path.clone())), fallback);
++        let fallback = default_windows_shell(None, None);
++        assert_eq!(default_windows_shell(None, Some(path.clone())), fallback);
+         std::fs::write(&path, b"MZ")?;
+-        assert_eq!(default_user_shell_from_path(Some(path.clone())), fallback);
++        assert_eq!(default_windows_shell(None, Some(path.clone())), fallback);
+         std::fs::copy(std::env::current_exe()?, &path)?;
+         assert_eq!(detect_shell_type(&path), Some(ShellType::PowerShell));
+         assert_eq!(
+-            default_user_shell_from_path(Some(path.clone())),
++            default_windows_shell(None, Some(path.clone())),
+             DetectedShell {
+                 shell_type: ShellType::PowerShell,
+                 shell_path: path.clone(),
+             }
+         );
+         std::fs::remove_file(&path)?;
+-        assert_eq!(default_user_shell_from_path(Some(path)), fallback);
++        assert_eq!(default_windows_shell(None, Some(path)), fallback);
++        Ok(())
++    }
++
++    #[cfg(windows)]
++    #[test]
++    fn windows_prefers_niu_over_valid_desktop_powershell() -> anyhow::Result<()> {
++        let dir = tempfile::tempdir()?;
++        let path = dir.path().join("pwsh.exe");
++        std::fs::copy(std::env::current_exe()?, &path)?;
++        assert!(is_windows_image(&path));
++        let niu = DetectedShell {
++            shell_type: ShellType::Niu,
++            shell_path: dir.path().join("niu.exe"),
++        };
++        assert_eq!(default_windows_shell(Some(niu.clone()), Some(path)), niu);
+         Ok(())
+     }
+ 

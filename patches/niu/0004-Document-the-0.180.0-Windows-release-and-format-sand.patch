@@ -1,0 +1,107 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: caomengxuan666 <114896873+caomengxuan666@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 13:14:04 +0800
+Subject: [PATCH 4/4] Document the 0.180.0 Windows release and format sandbox
+ root selection
+
+---
+ README.md                                   |  6 ++---
+ RELEASE.md                                  | 25 +++++++++++++++------
+ codex-rs/windows-sandbox-rs/src/identity.rs |  9 ++------
+ 3 files changed, 23 insertions(+), 17 deletions(-)
+
+diff --git a/README.md b/README.md
+index 283f3c0128f..863794ada96 100644
+--- a/README.md
++++ b/README.md
+@@ -3,15 +3,15 @@
+ This branch makes NiuBash a first-class Windows shell for Codex CLI.
+ 
+ - Detects `niu` and `niu.exe` as a stable shell type.
+-- Prefers NiuBash on Windows when it is installed, then falls back to
+-  PowerShell and `cmd.exe`.
++- Prefers NiuBash on Windows, including when Desktop provides PowerShell.
++  Falls back to Desktop PowerShell, system PowerShell, then `cmd.exe`.
+ - Runs NiuBash commands with `niu -C <script>` for profile-aware sessions
+   and `niu -c <script>` for plain non-login execution.
+ - Reuses the existing bash-like parsing, safety checks, approval
+   canonicalization, and `apply_patch` interception paths.
+ 
+ Install NiuBash from the
+-[NiuBash releases page](https://github.com/caomengxuan666/dsh-niu/releases), make sure
++[NiuBash releases page](https://github.com/unixwin/niubash/releases), make sure
+ `niu.exe` is on `PATH`, then run Codex normally on Windows. See
+ [`RELEASE.md`](RELEASE.md) for the manual release notes and asset checklist for
+ this fork.
+diff --git a/RELEASE.md b/RELEASE.md
+index 480d3c9200e..fbaaa23a1f8 100644
+--- a/RELEASE.md
++++ b/RELEASE.md
+@@ -1,8 +1,19 @@
+ # NiuBash Codex Release
+ 
+-This file is the manual release checklist for the `niu-first-class-shell`
+-branch. It intentionally does not add GitHub Actions or local build automation;
+-use existing release assets from the NiuBash project when publishing this fork.
++## 0.180.0
++
++This build tracks [OpenAI Codex rust-v0.180.0](https://github.com/openai/codex/releases/tag/rust-v0.180.0)
++at `cc8ab2ea5654c15673ca3095fee461c88429a0c3`. The fork tag is
++`codex-v0.180.0`. The Windows x64 package is
++`niu-codex-0.180.0-windows-x86_64.zip`.
++
++- Windows now selects NiuBash first even when Desktop supplies a valid
++  `CODEX_POWERSHELL_PATH`. Without NiuBash, Codex still checks Desktop's
++  PowerShell before falling back to the system shell.
++- Windows sandbox refresh includes the shell and helper directories in
++  launch-time read requests, subject to the upstream policy filters.
++  The fork retains batched write-deny ACL updates.
++- The full patch series and upstream commit are recorded under `patches/`.
+ 
+ ## Scope
+ 
+@@ -44,8 +55,8 @@ exercised against prebuilt binaries.
+ 
+ - Build the Windows x64 zip either locally or with the
+   `niu-codex-windows-build` workflow (manual dispatch).
+-- Name the release and tag `niu-codex-preview-<YYYYMMDD>` and the asset
+-  `niu-codex-preview-<YYYYMMDD>-windows-x86_64.zip`.
++- Name the release and tag `codex-v<version>` and the asset
++  `niu-codex-<version>-windows-x86_64.zip`.
+ - The zip is the canonical package directory, which
+   `scripts/build_codex_package.py` produces and validates
+   (`scripts/codex_package/layout.py` refuses to validate a package that is
+@@ -151,11 +162,11 @@ instead of routing command execution through PowerShell by default.
+ 
+ ### Assets
+ 
+-- `niu-codex-preview-<YYYYMMDD>-windows-x86_64.zip` — Codex CLI plus the
++- `niu-codex-<version>-windows-x86_64.zip` — Codex CLI plus the
+   Windows sandbox helpers (`codex-command-runner.exe`,
+   `codex-windows-sandbox-setup.exe`), built from this branch.
+ - The NiuBash shell runtime itself is installed separately from the
+-  [NiuBash releases page](https://github.com/caomengxuan666/dsh-niu/releases).
++  [NiuBash releases page](https://github.com/unixwin/niubash/releases).
+ 
+ ### Notes
+ 
+diff --git a/codex-rs/windows-sandbox-rs/src/identity.rs b/codex-rs/windows-sandbox-rs/src/identity.rs
+index 4560e450ba5..dbe8d155821 100644
+--- a/codex-rs/windows-sandbox-rs/src/identity.rs
++++ b/codex-rs/windows-sandbox-rs/src/identity.rs
+@@ -286,13 +286,8 @@ pub fn require_logon_sandbox_creds(
+     } else if additional_read_roots.is_empty() {
+         None
+     } else {
+-        let mut roots = crate::setup::gather_read_roots(
+-            command_cwd,
+-            permissions,
+-            env_map,
+-            codex_home,
+-            runtime,
+-        );
++        let mut roots =
++            crate::setup::gather_read_roots(command_cwd, permissions, env_map, codex_home, runtime);
+         roots.extend_from_slice(additional_read_roots);
+         Some(roots)
+     };

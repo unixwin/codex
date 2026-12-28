@@ -104,12 +104,20 @@ pub fn extract_bash_command(command: &[String]) -> Option<(&str, &str)> {
     let [shell, flag, script] = command else {
         return None;
     };
-    if !matches!(flag.as_str(), "-lc" | "-c")
-        || !matches!(
-            detect_shell_type(PathBuf::from(shell)),
-            Some(ShellType::Zsh) | Some(ShellType::Bash) | Some(ShellType::Sh)
-        )
-    {
+    let shell_type = detect_shell_type(PathBuf::from(shell));
+    let valid_shell_flag = match shell_type {
+        Some(ShellType::Zsh | ShellType::Bash | ShellType::Sh) => {
+            matches!(flag.as_str(), "-lc" | "-c")
+        }
+        // NiuBash exposes -C for profile-aware runs and -c for plain runs, not
+        // bash/zsh-style -lc. Accepting a flag NiuBash rejects would let that
+        // script pass through unextracted and therefore uninspected, so keep
+        // this set in step with the shell: add "-lc" only once NiuBash supports
+        // it (codex-rs/docs/niu-first-class-shell-plan.md).
+        Some(ShellType::Niu) => matches!(flag.as_str(), "-C" | "--repl-command" | "-c"),
+        _ => false,
+    };
+    if !valid_shell_flag {
         return None;
     }
     Some((shell, script))
@@ -516,6 +524,47 @@ mod tests {
         let command = vec!["zsh".to_string(), "-lc".to_string(), "ls".to_string()];
         let parsed = parse_shell_lc_plain_commands(&command).unwrap();
         assert_eq!(parsed, vec![vec!["ls".to_string()]]);
+    }
+
+    #[test]
+    fn parse_niu_repl_command_plain_commands() {
+        for flag in ["-C", "--repl-command"] {
+            let command = vec![
+                "niu".to_string(),
+                flag.to_string(),
+                "git status".to_string(),
+            ];
+            let parsed = parse_shell_lc_plain_commands(&command).unwrap();
+            assert_eq!(
+                parsed,
+                vec![vec!["git".to_string(), "status".to_string()]],
+                "{flag}"
+            );
+        }
+    }
+
+    #[test]
+    fn niu_wrapper_flags_match_the_shell_it_wraps() {
+        // Security boundary: a wrapper flag NiuBash does not support must not be
+        // treated as a shell wrapper, because the inner script would then skip
+        // command parsing and inspection entirely. NiuBash exposes -C and -c
+        // (plus --repl-command for REPL calls) and deliberately has no -lc.
+        for flag in ["-C", "-c", "--repl-command"] {
+            let command = vec!["niu".to_string(), flag.to_string(), "ls".to_string()];
+            assert_eq!(
+                extract_bash_command(&command),
+                Some(("niu", "ls")),
+                "{flag} must extract the wrapped script"
+            );
+        }
+        for flag in ["-lc", "-l", "-i", "--login"] {
+            let command = vec!["niu".to_string(), flag.to_string(), "ls".to_string()];
+            assert_eq!(
+                extract_bash_command(&command),
+                None,
+                "{flag} is not a NiuBash wrapper flag and must not be treated as one"
+            );
+        }
     }
 
     #[test]

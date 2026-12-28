@@ -381,7 +381,7 @@ impl ShellSnapshotCache {
             ShellType::Bash => ("-pc", "set +o privileged\n"),
             ShellType::Zsh => ("-fc", "setopt RCS\n"),
             ShellType::Sh => ("-c", ""),
-            ShellType::PowerShell | ShellType::Cmd => unreachable!(),
+            ShellType::PowerShell | ShellType::Cmd | ShellType::Niu => unreachable!(),
         };
         *flag = shell_flag.to_string();
         *script = if protected {

@@ -269,6 +269,7 @@ pub fn require_logon_sandbox_creds(
     codex_home: &Path,
     read_roots_override: Option<&[PathBuf]>,
     read_roots_include_platform_defaults: bool,
+    additional_read_roots: &[PathBuf],
     write_roots_override: Option<&[PathBuf]>,
     deny_read_paths_override: &[PathBuf],
     deny_write_paths_override: &[PathBuf],
@@ -276,6 +277,25 @@ pub fn require_logon_sandbox_creds(
     proxy_settings_mode: crate::WindowsSandboxProxySettingsMode,
 ) -> Result<SandboxCreds> {
     let runtime = crate::setup::current_setup_runtime();
+    // Include shell/helper roots in the filtered setup payload and in the
+    // synchronous launch set. Implicit defaults may still refresh in the background.
+    let mut requested_read = read_roots_override.unwrap_or_default().to_vec();
+    requested_read.extend_from_slice(additional_read_roots);
+    let read_roots = if read_roots_override.is_some() {
+        Some(requested_read.clone())
+    } else if additional_read_roots.is_empty() {
+        None
+    } else {
+        let mut roots = crate::setup::gather_read_roots(
+            command_cwd,
+            permissions,
+            env_map,
+            codex_home,
+            runtime,
+        );
+        roots.extend_from_slice(additional_read_roots);
+        Some(roots)
+    };
     let request = SandboxSetupRequest {
         permissions,
         command_cwd,
@@ -287,13 +307,13 @@ pub fn require_logon_sandbox_creds(
     run_setup_refresh_inner(
         request,
         crate::setup::SetupRootOverrides {
-            read_roots: read_roots_override.map(<[PathBuf]>::to_vec),
+            read_roots,
             read_roots_include_platform_defaults,
             write_roots: write_roots_override.map(<[PathBuf]>::to_vec),
             deny_read_paths: Some(deny_read_paths_override.to_vec()),
             deny_write_paths: Some(deny_write_paths_override.to_vec()),
         },
-        read_roots_override.unwrap_or_default(),
+        &requested_read,
         Some(&offline_proxy_settings),
         runtime,
     )?;
@@ -491,6 +511,7 @@ pub(crate) fn refresh_logon_sandbox_creds(
     codex_home: &Path,
     read_roots_override: Option<&[PathBuf]>,
     read_roots_include_platform_defaults: bool,
+    additional_read_roots: &[PathBuf],
     write_roots_override: Option<&[PathBuf]>,
     deny_read_paths_override: &[PathBuf],
     deny_write_paths_override: &[PathBuf],
@@ -505,6 +526,7 @@ pub(crate) fn refresh_logon_sandbox_creds(
         codex_home,
         read_roots_override,
         read_roots_include_platform_defaults,
+        additional_read_roots,
         write_roots_override,
         deny_read_paths_override,
         deny_write_paths_override,

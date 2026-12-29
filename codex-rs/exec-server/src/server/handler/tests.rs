@@ -457,3 +457,12 @@ async fn read_process_until_closed(
         );
     }
 }
+
+#[test]
+fn desktop_shell_name_only_translates_niu_for_upstream() {
+    assert_eq!(super::reported_shell_name("niu", true), "bash");
+    assert_eq!(super::reported_shell_name("niu", false), "niu");
+    for name in ["bash", "powershell", "cmd", "sh", "zsh"] {
+        assert_eq!(super::reported_shell_name(name, true), name);
+    }
+}

@@ -224,6 +224,8 @@ impl ExecServerCommand {
             let environment_id = self.environment_id.take().ok_or_else(|| {
                 anyhow::anyhow!("--environment-id is required when --remote is set")
             })?;
+            runtime_paths.desktop_shell_compat =
+                cfg!(windows) && environment_id.starts_with("ccarenv_b64_");
             let registration_auth = self
                 .registration_bearer_stdin
                 .then(codex_exec_server::registration_auth_from_stdin)

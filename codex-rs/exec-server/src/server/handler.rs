@@ -106,6 +106,16 @@ pub(crate) struct ExecServerHandler {
     initialized: AtomicBool,
 }
 
+// Upstream Desktop receivers only understand standard shell names. Niu
+// accepts both Bash invocation forms (-c and -lc). Keep its native path.
+fn reported_shell_name(name: &str, desktop_shell_compat: bool) -> &str {
+    if desktop_shell_compat && name == "niu" {
+        "bash"
+    } else {
+        name
+    }
+}
+
 impl ExecServerHandler {
     pub(crate) fn new(
         session_registry: Arc<SessionRegistry>,
@@ -187,7 +197,7 @@ impl ExecServerHandler {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(session);
         Ok(InitializeResponse {
             session_id,
-            environment_info: Some(local_environment_info()),
+            environment_info: Some(self.reported_environment_info()),
         })
     }
 
@@ -222,7 +232,15 @@ impl ExecServerHandler {
 
     pub(crate) fn environment_info(&self) -> Result<EnvironmentInfo, JSONRPCErrorError> {
         self.require_initialized_for("environment info")?;
-        Ok(local_environment_info())
+        Ok(self.reported_environment_info())
+    }
+
+    fn reported_environment_info(&self) -> EnvironmentInfo {
+        let mut info = local_environment_info();
+        info.shell.name =
+            reported_shell_name(&info.shell.name, self.runtime_paths.desktop_shell_compat)
+                .to_owned();
+        info
     }
 
     pub(crate) async fn environment_config_read(

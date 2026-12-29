@@ -1,5 +1,18 @@
 # NiuBash Codex Release
 
+## 0.180.1
+
+UnixWin Windows x64 revision based on [OpenAI Codex rust-v0.180.0](https://github.com/openai/codex/releases/tag/rust-v0.180.0).
+
+- For Windows remote registrations with a `ccarenv_b64_` environment ID, the
+  executor reports NiuBash as `bash` during initialization and environment
+  refresh. This lets clients that only recognize standard shell names use
+  the native `niu.exe` path with `-c` or `-lc`.
+- Local sessions still report `niu`. Other shells and remote registrations
+  keep their existing names. The package does not change hook trust settings.
+- Restart the desktop application after upgrading to start a new executor.
+  The original affected remote session has not been retested end to end.
+
 ## 0.180.0
 
 This build tracks [OpenAI Codex rust-v0.180.0](https://github.com/openai/codex/releases/tag/rust-v0.180.0)

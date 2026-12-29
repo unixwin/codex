@@ -23,6 +23,8 @@ pub struct ExecServerRuntimeOptions {
     pub tcp_upstream_proxy: Option<codex_network_proxy::TcpUpstreamProxy>,
     /// Only the sandbox preference from CLI flags, never other startup config or secrets.
     pub prefer_mxc: Option<bool>,
+    /// Desktop connects to an upstream receiver that only understands standard shell names.
+    pub desktop_shell_compat: bool,
     /// User-config opt-out of writable-root symlink checks beneath this host's home.
     #[cfg(target_os = "macos")]
     pub allowed_symlinked_codex_home: Option<AbsolutePathBuf>,
@@ -52,6 +54,7 @@ impl ExecServerRuntimeOptions {
             proxy_private_ips_via_upstream: false,
             tcp_upstream_proxy: None,
             prefer_mxc: None,
+            desktop_shell_compat: false,
             codex_self_exe: absolute_path(codex_self_exe)?,
             codex_linux_sandbox_exe: codex_linux_sandbox_exe.map(absolute_path).transpose()?,
             #[cfg(target_os = "macos")]

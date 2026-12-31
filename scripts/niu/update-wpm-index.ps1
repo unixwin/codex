@@ -116,7 +116,8 @@ Set-Or-AddProperty -Target $package -Name "version" -Value $Version
 Set-Or-AddProperty -Target $package -Name "kind" -Value "external"
 Set-Or-AddProperty -Target $package -Name "category" -Value "developer"
 Set-Or-AddProperty -Target $package -Name "license" -Value "Apache-2.0"
-Set-Or-AddProperty -Target $package -Name "commands" -Value @("codex")
+# The bin/codex.exe hardlink resolves its Code Mode host beside itself.
+Set-Or-AddProperty -Target $package -Name "commands" -Value @("codex", "codex-code-mode-host")
 Set-Or-AddProperty -Target $package -Name "homepage" -Value "https://github.com/$Repository"
 Set-Or-AddProperty -Target $package -Name "description" -Value (
     "Codex CLI (unofficial niu build of OpenAI Codex) as a native Windows package: " +

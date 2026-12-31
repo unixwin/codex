@@ -1,0 +1,23 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: caomengxuan666 <2507560089@qq.com>
+Date: Thu, 31 Dec 2026 14:36:51 +0800
+Subject: [PATCH] Keep the Code Mode host on PATH in WPM releases
+
+---
+ scripts/niu/update-wpm-index.ps1 | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/scripts/niu/update-wpm-index.ps1 b/scripts/niu/update-wpm-index.ps1
+index 316a58704d..00a144bfe4 100644
+--- a/scripts/niu/update-wpm-index.ps1
++++ b/scripts/niu/update-wpm-index.ps1
+@@ -116,7 +116,8 @@ Set-Or-AddProperty -Target $package -Name "version" -Value $Version
+ Set-Or-AddProperty -Target $package -Name "kind" -Value "external"
+ Set-Or-AddProperty -Target $package -Name "category" -Value "developer"
+ Set-Or-AddProperty -Target $package -Name "license" -Value "Apache-2.0"
+-Set-Or-AddProperty -Target $package -Name "commands" -Value @("codex")
++# The bin/codex.exe hardlink resolves its Code Mode host beside itself.
++Set-Or-AddProperty -Target $package -Name "commands" -Value @("codex", "codex-code-mode-host")
+ Set-Or-AddProperty -Target $package -Name "homepage" -Value "https://github.com/$Repository"
+ Set-Or-AddProperty -Target $package -Name "description" -Value (
+     "Codex CLI (unofficial niu build of OpenAI Codex) as a native Windows package: " +
